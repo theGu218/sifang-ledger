@@ -1,12 +1,46 @@
 import 'package:flutter_test/flutter_test.dart';
+import 'package:material_ui/material_ui.dart';
+import 'package:sifang_ledger/data/ledger_repository.dart';
 import 'package:sifang_ledger/main.dart';
 
 void main() {
-  testWidgets('私房记账基础首页正常渲染', (WidgetTester tester) async {
-    await tester.pumpWidget(const SifangLedgerApp());
+  testWidgets('端到端记一笔后明细首页立即展示收款方与月度支出', (WidgetTester tester) async {
+    final repo = InMemoryLedgerRepository();
+    await tester.pumpWidget(SifangLedgerApp(repository: repo));
+    await tester.pumpAndSettle();
 
-    expect(find.text('私房记账'), findsWidgets);
-    expect(find.text('纯本地 · 零联网 · 你的每一笔花销都清清楚楚'), findsOneWidget);
-    expect(find.textContaining('v0.0.1'), findsOneWidget);
+    // 初始为空账本
+    expect(find.text('本月还没有记账记录'), findsOneWidget);
+
+    // 点击记一笔按钮
+    await tester.tap(find.byKey(const Key('fab_add_tx')));
+    await tester.pumpAndSettle();
+
+    // 填写金额与收款方
+    await tester.enterText(find.byKey(const Key('tx_amount_field')), '15.50');
+    await tester.enterText(find.byKey(const Key('tx_payee_field')), '二食堂麻辣烫');
+
+    // 滚动外层列表到备注与保存按钮并提交
+    final outerScrollable = find.byType(Scrollable).first;
+    final noteField = find.byKey(const Key('tx_note_field'));
+    await tester.scrollUntilVisible(
+      noteField,
+      200,
+      scrollable: outerScrollable,
+    );
+    await tester.enterText(noteField, '加了个卤蛋');
+
+    final saveBtn = find.byKey(const Key('tx_save_button'));
+    await tester.scrollUntilVisible(
+      saveBtn,
+      200,
+      scrollable: outerScrollable,
+    );
+    await tester.tap(saveBtn);
+    await tester.pumpAndSettle();
+
+    // 回到首页后验证明细与本月总支出已更新
+    expect(find.text('二食堂麻辣烫'), findsOneWidget);
+    expect(find.text('¥15.50'), findsWidgets);
   });
 }
