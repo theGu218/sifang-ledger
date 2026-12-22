@@ -2,6 +2,7 @@ import 'package:material_ui/material_ui.dart';
 import 'package:sifang_ledger/state/ledger_controller.dart';
 import 'package:sifang_ledger/ui/pages/add_edit_transaction_page.dart';
 import 'package:sifang_ledger/ui/pages/insights_page.dart';
+import 'package:sifang_ledger/ui/pages/manage_page.dart';
 import 'package:sifang_ledger/ui/pages/transactions_page.dart';
 
 /// 主界面底部导航容器
@@ -42,11 +43,7 @@ class _HomeShellState extends State<HomeShell> {
         final pages = [
           TransactionsPage(controller: widget.controller),
           InsightsPage(controller: widget.controller),
-          const _PendingModulePlaceholder(
-            icon: Icons.tune_rounded,
-            title: '账户与管理',
-            description: '预算设置、分类账户管理、CSV 导出与本地备份正在接入中',
-          ),
+          ManagePage(controller: widget.controller),
         ];
 
         return Scaffold(
@@ -82,40 +79,6 @@ class _HomeShellState extends State<HomeShell> {
           ),
         );
       },
-    );
-  }
-}
-
-class _PendingModulePlaceholder extends StatelessWidget {
-  const _PendingModulePlaceholder({
-    required this.icon,
-    required this.title,
-    required this.description,
-  });
-
-  final IconData icon;
-  final String title;
-  final String description;
-
-  @override
-  Widget build(BuildContext context) {
-    return Scaffold(
-      appBar: AppBar(title: Text(title), centerTitle: true),
-      body: Center(
-        child: Padding(
-          padding: const EdgeInsets.all(24),
-          child: Column(
-            mainAxisAlignment: MainAxisAlignment.center,
-            children: [
-              Icon(icon, size: 56, color: Theme.of(context).colorScheme.primary),
-              const SizedBox(height: 12),
-              Text(title, style: Theme.of(context).textTheme.titleLarge),
-              const SizedBox(height: 8),
-              Text(description, textAlign: TextAlign.center),
-            ],
-          ),
-        ),
-      ),
     );
   }
 }
