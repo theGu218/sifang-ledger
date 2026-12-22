@@ -1,6 +1,7 @@
 import 'package:material_ui/material_ui.dart';
 import 'package:sifang_ledger/state/ledger_controller.dart';
 import 'package:sifang_ledger/ui/pages/add_edit_transaction_page.dart';
+import 'package:sifang_ledger/ui/pages/insights_page.dart';
 import 'package:sifang_ledger/ui/pages/transactions_page.dart';
 
 /// 主界面底部导航容器
@@ -40,11 +41,7 @@ class _HomeShellState extends State<HomeShell> {
       builder: (context, _) {
         final pages = [
           TransactionsPage(controller: widget.controller),
-          const _PendingModulePlaceholder(
-            icon: Icons.pie_chart_rounded,
-            title: '钱花哪儿了',
-            description: '月度分类占比、收款方排行榜与按天趋势图正在接入中',
-          ),
+          InsightsPage(controller: widget.controller),
           const _PendingModulePlaceholder(
             icon: Icons.tune_rounded,
             title: '账户与管理',

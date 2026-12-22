@@ -42,5 +42,32 @@ void main() {
     // 回到首页后验证明细与本月总支出已更新
     expect(find.text('二食堂麻辣烫'), findsOneWidget);
     expect(find.text('¥15.50'), findsWidgets);
+
+    // 切换到“钱花哪儿了”月度归纳页，验证分类排行与收款方排行及下钻明细
+    await tester.tap(find.text('钱花哪儿了'));
+    await tester.pumpAndSettle();
+
+    expect(find.text('花在什么上面了'), findsOneWidget);
+
+    final insightsScrollable = find.byType(Scrollable).last;
+    final payeeTitle = find.text('钱都花给谁了（收款方排行）');
+    await tester.scrollUntilVisible(
+      payeeTitle,
+      250,
+      scrollable: insightsScrollable,
+    );
+    expect(payeeTitle, findsOneWidget);
+
+    final payeeItem = find.text('二食堂麻辣烫').last;
+    await tester.scrollUntilVisible(
+      payeeItem,
+      200,
+      scrollable: insightsScrollable,
+    );
+    await tester.tap(payeeItem);
+    await tester.pumpAndSettle();
+
+    expect(find.textContaining('花给「二食堂麻辣烫」的每一笔'), findsOneWidget);
+    expect(find.text('共 1 笔 · 笔均 ¥15.50'), findsOneWidget);
   });
 }
