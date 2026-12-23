@@ -1,10 +1,14 @@
-name: CI 自动化校验
+name: CI 自动化校验与云端出包
 
 on:
   push:
     branches: [ main ]
+    tags: [ 'v*' ]
   pull_request:
     branches: [ main ]
+
+permissions:
+  contents: write
 
 jobs:
   verify:
@@ -37,7 +41,7 @@ jobs:
       - name: 运行自动化测试
         run: flutter test
 
-      - name: 试构建 Android Release APK
+      - name: 云端构建 Android Release APK
         run: flutter build apk --release
 
       - name: 隐私门禁：检查 Release 清单不含 INTERNET 联网权限
@@ -53,3 +57,26 @@ jobs:
             exit 1
           fi
           echo "隐私门禁通过：Release APK 零联网权限。"
+
+      - name: 上传 APK 构建产物（每次提交均可下载）
+        uses: actions/upload-artifact@v4
+        with:
+          name: sifang-ledger-release-apk
+          path: build/app/outputs/flutter-apk/app-release.apk
+          retention-days: 30
+
+      - name: 自动发布里程碑 GitHub Release 与 APK
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          APK_NAME="sifang-ledger-${TAG}.apk"
+          cp build/app/outputs/flutter-apk/app-release.apk "${APK_NAME}"
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" "${APK_NAME}" --clobber
+          else
+            gh release create "${TAG}" "${APK_NAME}" \
+              --title "私房记账 ${TAG}" \
+              --notes "自动化 CI 验证通过（静态分析 + 单元测试 + 零联网权限门禁）。直接下载下方 ${APK_NAME} 即可安装或覆盖升级。"
+          fi
