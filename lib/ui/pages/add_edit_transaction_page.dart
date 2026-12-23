@@ -29,6 +29,9 @@ class _AddEditTransactionPageState extends State<AddEditTransactionPage> {
   late DateTime _occurredAt;
   int? _selectedCategoryId;
   int? _selectedAccountId;
+  bool _manualCategorySelected = false;
+  bool _rememberPayeeRule = false;
+  ClassificationSource? _autoClassifiedSource;
   bool _saving = false;
 
   @override
@@ -45,6 +48,35 @@ class _AddEditTransactionPageState extends State<AddEditTransactionPage> {
     _selectedCategoryId = tx?.categoryId ?? _defaultCategoryIdFor(_type);
     _selectedAccountId =
         tx?.accountId ?? widget.controller.accounts.firstOrNull?.id;
+    _manualCategorySelected = widget.isEditing;
+  }
+
+  void _tryAutoClassify() {
+    if (_manualCategorySelected) return;
+    final payee = _payeeCtrl.text.trim();
+    if (payee.isEmpty) {
+      if (_autoClassifiedSource != null) {
+        setState(() => _autoClassifiedSource = null);
+      }
+      return;
+    }
+    final result = widget.controller.classifyPayee(
+      type: _type,
+      payee: payee,
+      note: _noteCtrl.text.trim(),
+    );
+    if (result == null) return;
+    if (result.source != ClassificationSource.fallback) {
+      setState(() {
+        _selectedCategoryId = result.category.id;
+        _autoClassifiedSource = result.source;
+        if (_noteCtrl.text.trim().isEmpty &&
+            result.suggestedNote != null &&
+            result.suggestedNote!.isNotEmpty) {
+          _noteCtrl.text = result.suggestedNote!;
+        }
+      });
+    }
   }
 
   @override
@@ -130,6 +162,15 @@ class _AddEditTransactionPageState extends State<AddEditTransactionPage> {
       } else {
         await widget.controller.addTransaction(tx);
       }
+
+      if (_rememberPayeeRule && _payeeCtrl.text.trim().isNotEmpty) {
+        await widget.controller.upsertPayeeRule(
+          PayeeRule(
+            payeeKeyword: _payeeCtrl.text.trim(),
+            categoryId: _selectedCategoryId!,
+          ),
+        );
+      }
       if (mounted) {
         Navigator.of(context).pop(true);
       }
@@ -213,8 +254,11 @@ class _AddEditTransactionPageState extends State<AddEditTransactionPage> {
               final nextType = selected.first;
               setState(() {
                 _type = nextType;
+                _manualCategorySelected = false;
+                _autoClassifiedSource = null;
                 _selectedCategoryId = _defaultCategoryIdFor(nextType);
               });
+              _tryAutoClassify();
             },
           ),
           const SizedBox(height: 16),
@@ -246,6 +290,10 @@ class _AddEditTransactionPageState extends State<AddEditTransactionPage> {
           TextField(
             key: const Key('tx_payee_field'),
             controller: _payeeCtrl,
+            onChanged: (_) {
+              setState(() {});
+              _tryAutoClassify();
+            },
             decoration: InputDecoration(
               labelText:
                   _type == TransactionType.expense ? '收款方 / 花给谁了' : '来源 / 付款方',
@@ -270,6 +318,7 @@ class _AddEditTransactionPageState extends State<AddEditTransactionPage> {
                   label: Text(p),
                   onPressed: () {
                     setState(() => _payeeCtrl.text = p);
+                    _tryAutoClassify();
                   },
                 );
               }).toList(),
@@ -278,11 +327,34 @@ class _AddEditTransactionPageState extends State<AddEditTransactionPage> {
           const SizedBox(height: 18),
 
           // 分类选择网格
-          Text(
-            '分类',
-            style: Theme.of(context).textTheme.titleSmall?.copyWith(
-                  fontWeight: FontWeight.w700,
+          Row(
+            children: [
+              Text(
+                '分类',
+                style: Theme.of(context).textTheme.titleSmall?.copyWith(
+                      fontWeight: FontWeight.w700,
+                    ),
+              ),
+              if (_autoClassifiedSource != null) ...[
+                const SizedBox(width: 8),
+                Container(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 8,
+                    vertical: 2,
+                  ),
+                  decoration: BoxDecoration(
+                    color: colorScheme.primaryContainer,
+                    borderRadius: BorderRadius.circular(10),
+                  ),
+                  child: Text(
+                    '已按${_autoClassifiedSource!.label}自动推荐',
+                    style: Theme.of(context).textTheme.labelSmall?.copyWith(
+                          color: colorScheme.onPrimaryContainer,
+                        ),
+                  ),
                 ),
+              ],
+            ],
           ),
           const SizedBox(height: 10),
           GridView.builder(
@@ -301,7 +373,11 @@ class _AddEditTransactionPageState extends State<AddEditTransactionPage> {
               final catColor = Color(cat.colorValue);
               return InkWell(
                 borderRadius: BorderRadius.circular(14),
-                onTap: () => setState(() => _selectedCategoryId = cat.id),
+                onTap: () => setState(() {
+                  _selectedCategoryId = cat.id;
+                  _manualCategorySelected = true;
+                  _autoClassifiedSource = null;
+                }),
                 child: AnimatedContainer(
                   duration: const Duration(milliseconds: 160),
                   decoration: BoxDecoration(
@@ -398,7 +474,19 @@ class _AddEditTransactionPageState extends State<AddEditTransactionPage> {
               ),
             ),
           ),
-          const SizedBox(height: 24),
+          if (_payeeCtrl.text.trim().isNotEmpty) ...[
+            const SizedBox(height: 8),
+            CheckboxListTile(
+              key: const Key('tx_remember_rule_checkbox'),
+              contentPadding: EdgeInsets.zero,
+              value: _rememberPayeeRule,
+              onChanged: (v) =>
+                  setState(() => _rememberPayeeRule = v ?? false),
+              title: Text('记住「${_payeeCtrl.text.trim()}」的分类'),
+              subtitle: const Text('写入私人记忆本，下次遇到自动归类'),
+            ),
+          ],
+          const SizedBox(height: 16),
 
           FilledButton.icon(
             key: const Key('tx_save_button'),

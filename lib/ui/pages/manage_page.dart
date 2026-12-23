@@ -7,8 +7,10 @@ import 'package:sifang_ledger/models/ledger_models.dart';
 import 'package:sifang_ledger/services/export_backup_service.dart';
 import 'package:sifang_ledger/state/ledger_controller.dart';
 import 'package:sifang_ledger/ui/pages/account_manage_page.dart';
+import 'package:sifang_ledger/ui/pages/bill_import_page.dart';
 import 'package:sifang_ledger/ui/pages/budget_settings_page.dart';
 import 'package:sifang_ledger/ui/pages/category_manage_page.dart';
+import 'package:sifang_ledger/ui/pages/payee_rules_page.dart';
 
 /// 「管理」页面：预算设置、账户与分类管理、CSV 表格导出、本地整库备份与恢复
 class ManagePage extends StatefulWidget {
@@ -265,12 +267,26 @@ class _ManagePageState extends State<ManagePage> {
                     );
                   },
                 ),
+                const Divider(height: 1, indent: 56),
+                ListTile(
+                  leading: const Icon(Icons.auto_awesome_outlined),
+                  title: const Text('私人记忆本（自动归类规则）'),
+                  subtitle: Text('已记住 ${ctrl.payeeRules.length} 条收款方归类规则'),
+                  trailing: const Icon(Icons.chevron_right_rounded),
+                  onTap: () {
+                    Navigator.of(context).push(
+                      MaterialPageRoute<void>(
+                        builder: (_) => PayeeRulesPage(controller: ctrl),
+                      ),
+                    );
+                  },
+                ),
               ],
             ),
           ),
           const SizedBox(height: 16),
 
-          _SectionTitle('数据导出与本地备份'),
+          _SectionTitle('账单导入与数据备份'),
           Card(
             elevation: 0,
             color: colorScheme.surfaceContainerLow,
@@ -279,6 +295,21 @@ class _ManagePageState extends State<ManagePage> {
             ),
             child: Column(
               children: [
+                ListTile(
+                  enabled: !_busy,
+                  leading: const Icon(Icons.file_upload_outlined),
+                  title: const Text('导入微信 / 支付宝官方账单'),
+                  subtitle: const Text('支持 .csv 与 .xlsx，自动智能归类与重复跳过'),
+                  trailing: const Icon(Icons.chevron_right_rounded),
+                  onTap: () {
+                    Navigator.of(context).push(
+                      MaterialPageRoute<void>(
+                        builder: (_) => BillImportPage(controller: ctrl),
+                      ),
+                    );
+                  },
+                ),
+                const Divider(height: 1, indent: 56),
                 ListTile(
                   enabled: !_busy,
                   leading: const Icon(Icons.table_view_rounded),
@@ -320,7 +351,7 @@ class _ManagePageState extends State<ManagePage> {
           const SizedBox(height: 24),
           Center(
             child: Text(
-              '私房记账 v0.1.0 · 本地离线开源版',
+              '私房记账 v0.2.0 · 本地离线开源版',
               style: Theme.of(context).textTheme.bodySmall?.copyWith(
                     color: colorScheme.outline,
                   ),

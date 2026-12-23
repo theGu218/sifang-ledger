@@ -1,6 +1,7 @@
 import 'package:flutter/foundation.dart';
 import 'package:sifang_ledger/data/ledger_repository.dart';
 import 'package:sifang_ledger/models/ledger_models.dart';
+import 'package:sifang_ledger/services/category_classifier.dart';
 
 /// 全局记账状态控制器：统一管理月份切换、筛选条件与数据刷新
 class LedgerController extends ChangeNotifier {
@@ -27,6 +28,7 @@ class LedgerController extends ChangeNotifier {
   List<AccountOverview> _accountOverviews = const [];
   List<TransactionDetail> _transactions = const [];
   List<String> _frequentPayees = const [];
+  List<PayeeRule> _payeeRules = const [];
   MonthlySummary? _monthlySummary;
 
   int get selectedYear => _selectedYear;
@@ -53,6 +55,7 @@ class LedgerController extends ChangeNotifier {
   List<AccountOverview> get accountOverviews => _accountOverviews;
   List<TransactionDetail> get transactions => _transactions;
   List<String> get frequentPayees => _frequentPayees;
+  List<PayeeRule> get payeeRules => _payeeRules;
   MonthlySummary? get monthlySummary => _monthlySummary;
 
   /// 重新拉取当前月份的全部数据
@@ -77,6 +80,7 @@ class LedgerController extends ChangeNotifier {
       ),
       repository.getMonthlySummary(_selectedYear, _selectedMonth),
       repository.getFrequentPayees(),
+      repository.getPayeeRules(),
     ]);
 
     _expenseCategories = results[0] as List<LedgerCategory>;
@@ -86,6 +90,7 @@ class LedgerController extends ChangeNotifier {
     _transactions = results[4] as List<TransactionDetail>;
     _monthlySummary = results[5] as MonthlySummary;
     _frequentPayees = results[6] as List<String>;
+    _payeeRules = results[7] as List<PayeeRule>;
     _loading = false;
     notifyListeners();
   }
@@ -204,5 +209,34 @@ class LedgerController extends ChangeNotifier {
     await repository.deleteAccount(id);
     if (_filterAccountId == id) _filterAccountId = null;
     await refresh();
+  }
+
+  Future<void> upsertPayeeRule(PayeeRule rule) async {
+    await repository.upsertPayeeRule(rule);
+    await refresh();
+  }
+
+  Future<void> deletePayeeRule(int id) async {
+    await repository.deletePayeeRule(id);
+    await refresh();
+  }
+
+  /// 调用纯本地三层引擎，根据收款方与备注实时推荐分类
+  ClassificationResult? classifyPayee({
+    required TransactionType type,
+    required String payee,
+    String note = '',
+  }) {
+    if (allCategories.isEmpty) return null;
+    final sameType =
+        type == TransactionType.expense ? _expenseCategories : _incomeCategories;
+    if (sameType.isEmpty) return null;
+    return CategoryClassifier.classify(
+      type: type,
+      payee: payee,
+      note: note,
+      categories: allCategories,
+      personalRules: _payeeRules,
+    );
   }
 }

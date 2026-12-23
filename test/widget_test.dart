@@ -70,4 +70,59 @@ void main() {
     expect(find.textContaining('花给「二食堂麻辣烫」的每一笔'), findsOneWidget);
     expect(find.text('共 1 笔 · 笔均 ¥15.50'), findsOneWidget);
   });
+
+  testWidgets('记账勾选记住收款方后写入私人记忆本，下次输入同一收款方自动推荐分类',
+      (WidgetTester tester) async {
+    final repo = InMemoryLedgerRepository();
+    await tester.pumpWidget(SifangLedgerApp(repository: repo));
+    await tester.pumpAndSettle();
+
+    // 第一次记账：王阿姨 -> 手动选“零食饮品”并勾选记住规则
+    await tester.tap(find.byKey(const Key('fab_add_tx')));
+    await tester.pumpAndSettle();
+
+    await tester.enterText(find.byKey(const Key('tx_amount_field')), '8.00');
+    await tester.enterText(find.byKey(const Key('tx_payee_field')), '王阿姨');
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.text('零食饮品'));
+    await tester.pumpAndSettle();
+
+    final outerScrollable = find.byType(Scrollable).first;
+    final rememberBox = find.byKey(const Key('tx_remember_rule_checkbox'));
+    await tester.scrollUntilVisible(
+      rememberBox,
+      200,
+      scrollable: outerScrollable,
+    );
+    await tester.ensureVisible(rememberBox);
+    await tester.pumpAndSettle();
+    await tester.tap(rememberBox);
+    await tester.pumpAndSettle();
+
+    final saveBtn = find.byKey(const Key('tx_save_button'));
+    await tester.scrollUntilVisible(
+      saveBtn,
+      200,
+      scrollable: outerScrollable,
+    );
+    await tester.ensureVisible(saveBtn);
+    await tester.pumpAndSettle();
+    await tester.tap(saveBtn);
+    await tester.pumpAndSettle();
+
+    // 验证私人记忆本已记录“王阿姨”
+    final rules = await repo.getPayeeRules();
+    expect(rules.length, 1);
+    expect(rules.first.payeeKeyword, '王阿姨');
+
+    // 第二次再记一笔，输入“王阿姨”后自动按私人记忆本推荐分类
+    await tester.tap(find.byKey(const Key('fab_add_tx')));
+    await tester.pumpAndSettle();
+
+    await tester.enterText(find.byKey(const Key('tx_payee_field')), '王阿姨');
+    await tester.pumpAndSettle();
+
+    expect(find.text('已按私人记忆本自动推荐'), findsOneWidget);
+  });
 }
