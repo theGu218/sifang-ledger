@@ -41,6 +41,26 @@ jobs:
       - name: 运行自动化测试
         run: flutter test
 
+      - name: 配置正式发布签名（如已设置 Repository Secrets）
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEYSTORE_ALIAS: ${{ secrets.ANDROID_KEYSTORE_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          if [ -n "$ANDROID_KEYSTORE_BASE64" ]; then
+            printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 -d > android/app/release-keystore.jks
+            {
+              printf 'storePassword=%s\n' "$ANDROID_KEYSTORE_PASSWORD"
+              printf 'keyPassword=%s\n' "$ANDROID_KEY_PASSWORD"
+              printf 'keyAlias=%s\n' "$ANDROID_KEYSTORE_ALIAS"
+              printf 'storeFile=release-keystore.jks\n'
+            } > android/key.properties
+            echo "已启用专属永久 Release 签名。"
+          else
+            echo "未检测到签名 Secrets，回退默认测试签名构建。"
+          fi
+
       - name: 云端构建 Android Release APK
         run: flutter build apk --release
 
