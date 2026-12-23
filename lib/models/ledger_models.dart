@@ -494,3 +494,83 @@ class AccountOverview {
   int get currentBalanceCents =>
       account.initialBalanceCents + incomeCents - expenseCents;
 }
+
+/// 私人记忆本规则模型：记住某个收款方/商户固定归入哪个分类
+class PayeeRule {
+  const PayeeRule({
+    this.id,
+    required this.payeeKeyword,
+    required this.categoryId,
+    this.defaultNote = '',
+    this.createdAt,
+  });
+
+  final int? id;
+  final String payeeKeyword;
+  final int categoryId;
+  final String defaultNote;
+  final DateTime? createdAt;
+
+  PayeeRule copyWith({
+    int? id,
+    String? payeeKeyword,
+    int? categoryId,
+    String? defaultNote,
+    DateTime? createdAt,
+  }) {
+    return PayeeRule(
+      id: id ?? this.id,
+      payeeKeyword: payeeKeyword ?? this.payeeKeyword,
+      categoryId: categoryId ?? this.categoryId,
+      defaultNote: defaultNote ?? this.defaultNote,
+      createdAt: createdAt ?? this.createdAt,
+    );
+  }
+
+  Map<String, Object?> toMap() => {
+        if (id != null) 'id': id,
+        'payee_keyword': payeeKeyword.trim(),
+        'category_id': categoryId,
+        'default_note': defaultNote.trim(),
+        'created_at': (createdAt ?? DateTime.now()).millisecondsSinceEpoch,
+      };
+
+  factory PayeeRule.fromMap(Map<String, Object?> map) {
+    return PayeeRule(
+      id: map['id'] as int?,
+      payeeKeyword: map['payee_keyword'] as String,
+      categoryId: map['category_id'] as int,
+      defaultNote: (map['default_note'] as String?) ?? '',
+      createdAt: map['created_at'] != null
+          ? DateTime.fromMillisecondsSinceEpoch(map['created_at'] as int)
+          : null,
+    );
+  }
+}
+
+/// 智能归类命中来源
+enum ClassificationSource {
+  personalMemory('私人记忆本'),
+  builtinKeyword('内置词典'),
+  billHint('账单原分类'),
+  fallback('默认兜底');
+
+  const ClassificationSource(this.label);
+
+  final String label;
+}
+
+/// 智能归类结果
+class ClassificationResult {
+  const ClassificationResult({
+    required this.category,
+    required this.source,
+    this.matchedKeyword,
+    this.suggestedNote,
+  });
+
+  final LedgerCategory category;
+  final ClassificationSource source;
+  final String? matchedKeyword;
+  final String? suggestedNote;
+}

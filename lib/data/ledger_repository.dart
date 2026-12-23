@@ -40,12 +40,22 @@ abstract class ILedgerRepository {
     DateTime? nowOverride,
   });
 
+  /// 私人记忆本规则 CRUD
+  Future<List<PayeeRule>> getPayeeRules();
+  Future<int> upsertPayeeRule(PayeeRule rule);
+  Future<void> deletePayeeRule(int id);
+
+  /// 批量入库与已导入外部单号查询（供阶段 2 账单导入去重使用）
+  Future<Set<String>> getExistingExternalIds();
+  Future<int> addTransactionsBatch(List<LedgerTransaction> transactions);
+
   /// 整库快照替换（用于本地 JSON 备份恢复）
   Future<void> replaceAllData({
     required List<LedgerCategory> categories,
     required List<LedgerAccount> accounts,
     required List<LedgerTransaction> transactions,
     required List<LedgerBudget> budgets,
+    List<PayeeRule> payeeRules = const [],
   });
 }
 
@@ -416,11 +426,75 @@ class LedgerRepository implements ILedgerRepository {
   }
 
   @override
+  Future<List<PayeeRule>> getPayeeRules() async {
+    final db = await _db;
+    final rows = await db.query(
+      'payee_rules',
+      orderBy: 'created_at DESC, id DESC',
+    );
+    return rows.map(PayeeRule.fromMap).toList();
+  }
+
+  @override
+  Future<int> upsertPayeeRule(PayeeRule rule) async {
+    final keyword = rule.payeeKeyword.trim();
+    if (keyword.isEmpty) {
+      throw ArgumentError('收款方关键词不能为空');
+    }
+    final db = await _db;
+    return db.insert(
+      'payee_rules',
+      rule.copyWith(payeeKeyword: keyword).toMap(),
+      conflictAlgorithm: ConflictAlgorithm.replace,
+    );
+  }
+
+  @override
+  Future<void> deletePayeeRule(int id) async {
+    final db = await _db;
+    await db.delete('payee_rules', where: 'id = ?', whereArgs: [id]);
+  }
+
+  @override
+  Future<Set<String>> getExistingExternalIds() async {
+    final db = await _db;
+    final rows = await db.query(
+      'transactions',
+      columns: ['external_id'],
+      where: 'external_id IS NOT NULL',
+    );
+    return rows
+        .map((r) => r['external_id'] as String?)
+        .whereType<String>()
+        .toSet();
+  }
+
+  @override
+  Future<int> addTransactionsBatch(List<LedgerTransaction> transactions) async {
+    if (transactions.isEmpty) return 0;
+    final db = await _db;
+    var inserted = 0;
+    await db.transaction((txn) async {
+      for (final tx in transactions) {
+        if (tx.amountCents <= 0) continue;
+        final rowId = await txn.insert(
+          'transactions',
+          tx.toMap(),
+          conflictAlgorithm: ConflictAlgorithm.ignore,
+        );
+        if (rowId > 0) inserted++;
+      }
+    });
+    return inserted;
+  }
+
+  @override
   Future<void> replaceAllData({
     required List<LedgerCategory> categories,
     required List<LedgerAccount> accounts,
     required List<LedgerTransaction> transactions,
     required List<LedgerBudget> budgets,
+    List<PayeeRule> payeeRules = const [],
   }) async {
     if (categories.isEmpty || accounts.isEmpty) {
       throw ArgumentError('备份数据缺少必要分类或账户');
@@ -441,6 +515,9 @@ class LedgerRepository implements ILedgerRepository {
       }
       for (final b in budgets) {
         await txn.insert('budgets', b.toMap());
+      }
+      for (final r in payeeRules) {
+        await txn.insert('payee_rules', r.toMap());
       }
       for (final t in transactions) {
         await txn.insert('transactions', t.toMap());
@@ -472,10 +549,12 @@ class InMemoryLedgerRepository implements ILedgerRepository {
   final List<LedgerAccount> _accounts = [];
   final List<LedgerTransaction> _transactions = [];
   final List<LedgerBudget> _budgets = [];
+  final List<PayeeRule> _payeeRules = [];
   int _nextCategoryId = 1;
   int _nextAccountId = 1;
   int _nextTxId = 1;
   int _nextBudgetId = 1;
+  int _nextRuleId = 1;
 
   @override
   Future<List<LedgerCategory>> getCategories({TransactionType? type}) async {
@@ -522,6 +601,7 @@ class InMemoryLedgerRepository implements ILedgerRepository {
       }
     }
     _budgets.removeWhere((b) => b.categoryId == categoryId);
+    _payeeRules.removeWhere((r) => r.categoryId == categoryId);
     _categories.removeAt(targetIdx);
   }
 
@@ -729,11 +809,72 @@ class InMemoryLedgerRepository implements ILedgerRepository {
   }
 
   @override
+  Future<List<PayeeRule>> getPayeeRules() async {
+    final list = List<PayeeRule>.from(_payeeRules);
+    list.sort((a, b) {
+      final tA = a.createdAt ?? DateTime.fromMillisecondsSinceEpoch(0);
+      final tB = b.createdAt ?? DateTime.fromMillisecondsSinceEpoch(0);
+      return tB.compareTo(tA);
+    });
+    return list;
+  }
+
+  @override
+  Future<int> upsertPayeeRule(PayeeRule rule) async {
+    final keyword = rule.payeeKeyword.trim();
+    if (keyword.isEmpty) {
+      throw ArgumentError('收款方关键词不能为空');
+    }
+    _payeeRules.removeWhere((r) => r.payeeKeyword == keyword);
+    final id = _nextRuleId++;
+    _payeeRules.add(
+      rule.copyWith(
+        id: id,
+        payeeKeyword: keyword,
+        createdAt: rule.createdAt ?? DateTime.now(),
+      ),
+    );
+    return id;
+  }
+
+  @override
+  Future<void> deletePayeeRule(int id) async {
+    _payeeRules.removeWhere((r) => r.id == id);
+  }
+
+  @override
+  Future<Set<String>> getExistingExternalIds() async {
+    return _transactions
+        .map((t) => t.externalId)
+        .whereType<String>()
+        .toSet();
+  }
+
+  @override
+  Future<int> addTransactionsBatch(List<LedgerTransaction> transactions) async {
+    final existing = await getExistingExternalIds();
+    var inserted = 0;
+    for (final tx in transactions) {
+      if (tx.amountCents <= 0) continue;
+      if (tx.externalId != null && existing.contains(tx.externalId)) {
+        continue;
+      }
+      await addTransaction(tx);
+      if (tx.externalId != null) {
+        existing.add(tx.externalId!);
+      }
+      inserted++;
+    }
+    return inserted;
+  }
+
+  @override
   Future<void> replaceAllData({
     required List<LedgerCategory> categories,
     required List<LedgerAccount> accounts,
     required List<LedgerTransaction> transactions,
     required List<LedgerBudget> budgets,
+    List<PayeeRule> payeeRules = const [],
   }) async {
     if (categories.isEmpty || accounts.isEmpty) {
       throw ArgumentError('备份数据缺少必要分类或账户');
@@ -750,5 +891,8 @@ class InMemoryLedgerRepository implements ILedgerRepository {
     _budgets
       ..clear()
       ..addAll(budgets);
+    _payeeRules
+      ..clear()
+      ..addAll(payeeRules);
   }
 }

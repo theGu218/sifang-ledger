@@ -74,6 +74,7 @@ class ExportBackupService {
     final categories = await repo.getCategories();
     final accounts = await repo.getAccounts();
     final budgets = await repo.getAllBudgets();
+    final payeeRules = await repo.getPayeeRules();
     final details = await repo.queryTransactions();
     final transactions = details.map((d) => d.transaction).toList();
 
@@ -84,6 +85,7 @@ class ExportBackupService {
       'categories': categories.map((c) => c.toMap()).toList(),
       'accounts': accounts.map((a) => a.toMap()).toList(),
       'budgets': budgets.map((b) => b.toMap()).toList(),
+      'payeeRules': payeeRules.map((r) => r.toMap()).toList(),
       'transactions': transactions.map((t) => t.toMap()).toList(),
     };
     return const JsonEncoder.withIndent('  ').convert(payload);
@@ -157,11 +159,20 @@ class ExportBackupService {
       }
     }
 
+    final rawPayeeRules = decoded['payeeRules'];
+    final payeeRules = rawPayeeRules is List
+        ? rawPayeeRules
+            .map((e) => PayeeRule.fromMap(Map<String, Object?>.from(e as Map)))
+            .where((r) => catIds.contains(r.categoryId))
+            .toList()
+        : const <PayeeRule>[];
+
     await repo.replaceAllData(
       categories: categories,
       accounts: accounts,
       transactions: transactions,
       budgets: budgets,
+      payeeRules: payeeRules,
     );
 
     return BackupRestoreResult(
