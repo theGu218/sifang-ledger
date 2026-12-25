@@ -136,7 +136,7 @@ class AutoCaptureBridge {
       final raw = await _channel.invokeMethod<Map<Object?, Object?>>('getStatus');
       if (raw == null) return AutoCaptureStatus.unsupported;
       return AutoCaptureStatus.fromMap(raw);
-    } on MissingPluginException {
+    } catch (_) {
       return AutoCaptureStatus.unsupported;
     }
   }
@@ -222,7 +222,7 @@ class AutoCaptureBridge {
     try {
       final list = await _channel.invokeMethod<List<Object?>>('getDiagnosticLogs');
       return list?.whereType<String>().toList() ?? const [];
-    } on MissingPluginException {
+    } catch (_) {
       return const [];
     }
   }

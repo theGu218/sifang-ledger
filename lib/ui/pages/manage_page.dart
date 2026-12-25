@@ -7,6 +7,7 @@ import 'package:sifang_ledger/models/ledger_models.dart';
 import 'package:sifang_ledger/services/export_backup_service.dart';
 import 'package:sifang_ledger/state/ledger_controller.dart';
 import 'package:sifang_ledger/ui/pages/account_manage_page.dart';
+import 'package:sifang_ledger/ui/pages/auto_capture_settings_page.dart';
 import 'package:sifang_ledger/ui/pages/bill_import_page.dart';
 import 'package:sifang_ledger/ui/pages/budget_settings_page.dart';
 import 'package:sifang_ledger/ui/pages/category_manage_page.dart';
@@ -211,6 +212,52 @@ class _ManagePageState extends State<ManagePage> {
           ),
           const SizedBox(height: 16),
 
+          _SectionTitle('自动与快捷记账'),
+          Card(
+            elevation: 0,
+            color: colorScheme.surfaceContainerLow,
+            shape: RoundedRectangleBorder(
+              borderRadius: BorderRadius.circular(16),
+            ),
+            child: Column(
+              children: [
+                ListTile(
+                  key: const Key('manage_auto_capture_tile'),
+                  leading: Icon(
+                    Icons.bolt_rounded,
+                    color: colorScheme.primary,
+                  ),
+                  title: const Text(
+                    '自动记账与权限体检',
+                    style: TextStyle(fontWeight: FontWeight.w600),
+                  ),
+                  subtitle: const Text('支付宝/微信离线识别 · 双模式悬浮窗 · OriginOS 保活引导'),
+                  trailing: const Icon(Icons.chevron_right_rounded),
+                  onTap: () {
+                    Navigator.of(context).push(
+                      MaterialPageRoute<void>(
+                        builder: (_) =>
+                            AutoCaptureSettingsPage(controller: ctrl),
+                      ),
+                    );
+                  },
+                ),
+                const Divider(height: 1, indent: 56),
+                ListTile(
+                  leading: const Icon(Icons.document_scanner_outlined),
+                  title: const Text('截屏一键识图记账（半自动）'),
+                  subtitle: const Text('免无障碍权限 · 选一张支付截图离线秒填账单'),
+                  trailing: const Icon(Icons.chevron_right_rounded),
+                  onTap: () => ScreenshotCaptureHelper.pickImageAndRecognize(
+                    context,
+                    ctrl,
+                  ),
+                ),
+              ],
+            ),
+          ),
+          const SizedBox(height: 16),
+
           _SectionTitle('账本配置'),
           Card(
             elevation: 0,
@@ -351,7 +398,7 @@ class _ManagePageState extends State<ManagePage> {
           const SizedBox(height: 24),
           Center(
             child: Text(
-              '私房记账 v0.2.0 · 本地离线开源版',
+              '私房记账 v0.3.0 · 本地离线开源版',
               style: Theme.of(context).textTheme.bodySmall?.copyWith(
                     color: colorScheme.outline,
                   ),

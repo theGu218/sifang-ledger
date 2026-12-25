@@ -125,4 +125,30 @@ void main() {
 
     expect(find.text('已按私人记忆本自动推荐'), findsOneWidget);
   });
+
+  testWidgets('管理页可进入自动记账设置页并展示双模式弹窗与 OriginOS 引导',
+      (WidgetTester tester) async {
+    final repo = InMemoryLedgerRepository();
+    await tester.pumpWidget(SifangLedgerApp(repository: repo));
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.text('管理'));
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.byKey(const Key('manage_auto_capture_tile')));
+    await tester.pumpAndSettle();
+
+    expect(find.text('自动记账与权限体检'), findsOneWidget);
+    expect(find.text('倒计时自动保存'), findsOneWidget);
+    expect(find.text('手动点击确认'), findsOneWidget);
+
+    final settingsScroll = find.byType(Scrollable).last;
+    final originGuide = find.text('OriginOS 防掉无障碍三步建议');
+    await tester.scrollUntilVisible(
+      originGuide,
+      250,
+      scrollable: settingsScroll,
+    );
+    expect(originGuide, findsOneWidget);
+  });
 }

@@ -1,11 +1,15 @@
+import 'dart:async';
+
 import 'package:material_ui/material_ui.dart';
+import 'package:sifang_ledger/services/auto_capture_bridge.dart';
 import 'package:sifang_ledger/state/ledger_controller.dart';
 import 'package:sifang_ledger/ui/pages/add_edit_transaction_page.dart';
+import 'package:sifang_ledger/ui/pages/auto_capture_settings_page.dart';
 import 'package:sifang_ledger/ui/pages/insights_page.dart';
 import 'package:sifang_ledger/ui/pages/manage_page.dart';
 import 'package:sifang_ledger/ui/pages/transactions_page.dart';
 
-/// 主界面底部导航容器
+/// 主界面底部导航容器（含后台自动记账返回刷新与系统分享截图接收）
 class HomeShell extends StatefulWidget {
   const HomeShell({
     super.key,
@@ -18,13 +22,55 @@ class HomeShell extends StatefulWidget {
   State<HomeShell> createState() => _HomeShellState();
 }
 
-class _HomeShellState extends State<HomeShell> {
+class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
   int _tabIndex = 0;
+  StreamSubscription<String>? _sharedImageSub;
 
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     widget.controller.refresh();
+    _initSharedImageHandling();
+  }
+
+  @override
+  void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    _sharedImageSub?.cancel();
+    super.dispose();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    // 从支付宝/微信悬浮窗记账切回主界面时，自动刷新最新本地数据
+    if (state == AppLifecycleState.resumed) {
+      widget.controller.refresh();
+    }
+  }
+
+  void _initSharedImageHandling() {
+    _sharedImageSub = AutoCaptureBridge.onSharedImagePath.listen((imagePath) {
+      if (!mounted) return;
+      ScreenshotCaptureHelper.recognizePathAndOpenEntry(
+        context: context,
+        controller: widget.controller,
+        imagePath: imagePath,
+        deleteAfterUse: true,
+      );
+    });
+
+    WidgetsBinding.instance.addPostFrameCallback((_) async {
+      final pendingPath = await AutoCaptureBridge.consumePendingSharedImage();
+      if (pendingPath != null && mounted) {
+        await ScreenshotCaptureHelper.recognizePathAndOpenEntry(
+          context: context,
+          controller: widget.controller,
+          imagePath: pendingPath,
+          deleteAfterUse: true,
+        );
+      }
+    });
   }
 
   Future<void> _openAddTransaction() async {

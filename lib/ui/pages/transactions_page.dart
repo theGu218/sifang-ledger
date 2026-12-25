@@ -4,6 +4,7 @@ import 'package:sifang_ledger/models/ledger_models.dart';
 import 'package:sifang_ledger/state/ledger_controller.dart';
 import 'package:sifang_ledger/ui/icon_registry.dart';
 import 'package:sifang_ledger/ui/pages/add_edit_transaction_page.dart';
+import 'package:sifang_ledger/ui/pages/auto_capture_settings_page.dart';
 import 'package:sifang_ledger/ui/widgets/month_switcher.dart';
 
 /// 流水明细首页：月度收支概览 + 预算预警 + 搜索筛选 + 按天分组账单
@@ -206,6 +207,14 @@ class _TransactionsPageState extends State<TransactionsPage> {
           onJumpToCurrent: ctrl.jumpToCurrentMonth,
         ),
         centerTitle: true,
+        actions: [
+          IconButton(
+            tooltip: '截屏一键识图记账',
+            icon: const Icon(Icons.document_scanner_outlined),
+            onPressed: () =>
+                ScreenshotCaptureHelper.pickImageAndRecognize(context, ctrl),
+          ),
+        ],
       ),
       body: RefreshIndicator(
         onRefresh: ctrl.refresh,

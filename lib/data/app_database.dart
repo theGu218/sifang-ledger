@@ -1,5 +1,6 @@
 import 'package:path/path.dart' as p;
 import 'package:sifang_ledger/data/default_seed.dart';
+import 'package:sifang_ledger/services/auto_capture_bridge.dart';
 import 'package:sqflite/sqflite.dart';
 
 /// 本地 SQLite 数据库管理类（纯本地存储，绝不上传云端）
@@ -32,6 +33,8 @@ class AppDatabase {
         onCreate: _onCreate,
       ),
     );
+    // 将实际数据库绝对路径同步给 Android 原生自动记账引擎，确保悬浮窗直写同一个库
+    await AutoCaptureBridge.syncDatabasePath(dbPath);
     return _db!;
   }
 

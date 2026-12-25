@@ -1,6 +1,7 @@
 import 'package:intl/intl.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:sifang_ledger/models/ledger_models.dart';
+import 'package:sifang_ledger/services/payment_text_parser.dart';
 import 'package:sifang_ledger/state/ledger_controller.dart';
 import 'package:sifang_ledger/ui/icon_registry.dart';
 
@@ -10,10 +11,14 @@ class AddEditTransactionPage extends StatefulWidget {
     super.key,
     required this.controller,
     this.initialDetail,
+    this.prefillEvent,
   });
 
   final LedgerController controller;
   final TransactionDetail? initialDetail;
+
+  /// 半自动离线 OCR 识图预填草稿
+  final ParsedPaymentEvent? prefillEvent;
 
   bool get isEditing => initialDetail != null;
 
@@ -38,17 +43,36 @@ class _AddEditTransactionPageState extends State<AddEditTransactionPage> {
   void initState() {
     super.initState();
     final tx = widget.initialDetail?.transaction;
-    _type = tx?.type ?? TransactionType.expense;
+    final prefill = widget.prefillEvent;
+    _type = tx?.type ?? prefill?.type ?? TransactionType.expense;
     _amountCtrl = TextEditingController(
-      text: tx != null ? MoneyFormat.formatYuan(tx.amountCents) : '',
+      text: tx != null
+          ? MoneyFormat.formatYuan(tx.amountCents)
+          : (prefill != null ? MoneyFormat.formatYuan(prefill.amountCents) : ''),
     );
-    _payeeCtrl = TextEditingController(text: tx?.payee ?? '');
+    _payeeCtrl = TextEditingController(text: tx?.payee ?? prefill?.payee ?? '');
     _noteCtrl = TextEditingController(text: tx?.note ?? '');
     _occurredAt = tx?.occurredAt ?? DateTime.now();
     _selectedCategoryId = tx?.categoryId ?? _defaultCategoryIdFor(_type);
-    _selectedAccountId =
-        tx?.accountId ?? widget.controller.accounts.firstOrNull?.id;
+    _selectedAccountId = tx?.accountId ?? _preferredAccountIdFor(prefill);
     _manualCategorySelected = widget.isEditing;
+    if (!widget.isEditing && prefill != null && prefill.payee.isNotEmpty) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) _tryAutoClassify();
+      });
+    }
+  }
+
+  int? _preferredAccountIdFor(ParsedPaymentEvent? prefill) {
+    final accounts = widget.controller.accounts;
+    if (accounts.isEmpty) return null;
+    if (prefill != null && prefill.app.preferredAccountName.isNotEmpty) {
+      final matched = accounts.where(
+        (a) => a.name == prefill.app.preferredAccountName,
+      );
+      if (matched.isNotEmpty) return matched.first.id;
+    }
+    return accounts.first.id;
   }
 
   void _tryAutoClassify() {
@@ -152,7 +176,10 @@ class _AddEditTransactionPageState extends State<AddEditTransactionPage> {
         payee: _payeeCtrl.text.trim(),
         note: _noteCtrl.text.trim(),
         occurredAt: _occurredAt,
-        source: existing?.source ?? TransactionSource.manual,
+        source: existing?.source ??
+            (widget.prefillEvent != null
+                ? TransactionSource.autoCapture
+                : TransactionSource.manual),
         externalId: existing?.externalId,
         createdAt: existing?.createdAt,
       );
