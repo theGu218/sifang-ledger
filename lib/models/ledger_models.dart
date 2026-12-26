@@ -266,7 +266,6 @@ class LedgerTransaction {
   }
 
   Map<String, Object?> toMap() {
-    final now = DateTime.now().millisecondsSinceEpoch;
     return {
       if (id != null) 'id': id,
       'type': type.code,
@@ -279,7 +278,7 @@ class LedgerTransaction {
       'source': source.code,
       'external_id': externalId,
       'created_at': (createdAt ?? occurredAt).millisecondsSinceEpoch,
-      'updated_at': now,
+      'updated_at': (updatedAt ?? DateTime.now()).millisecondsSinceEpoch,
     };
   }
 
@@ -325,12 +324,20 @@ class LedgerBudget {
     required this.yearMonth,
     this.categoryId = 0,
     required this.amountCents,
-  });
+  }) : _updatedAt = null;
+
+  LedgerBudget.fromMap(Map<String, Object?> map)
+      : id = map['id'] as int?,
+        yearMonth = map['year_month'] as String,
+        categoryId = map['category_id'] as int,
+        amountCents = map['amount_cents'] as int,
+        _updatedAt = map['updated_at'] as int?;
 
   final int? id;
   final String yearMonth;
   final int categoryId;
   final int amountCents;
+  final int? _updatedAt;
 
   bool get isTotalBudget => categoryId == 0;
 
@@ -339,17 +346,8 @@ class LedgerBudget {
         'year_month': yearMonth,
         'category_id': categoryId,
         'amount_cents': amountCents,
-        'updated_at': DateTime.now().millisecondsSinceEpoch,
+        'updated_at': _updatedAt ?? DateTime.now().millisecondsSinceEpoch,
       };
-
-  factory LedgerBudget.fromMap(Map<String, Object?> map) {
-    return LedgerBudget(
-      id: map['id'] as int?,
-      yearMonth: map['year_month'] as String,
-      categoryId: map['category_id'] as int,
-      amountCents: map['amount_cents'] as int,
-    );
-  }
 }
 
 /// 分类汇总排行项（回答“钱花在什么上面了”）

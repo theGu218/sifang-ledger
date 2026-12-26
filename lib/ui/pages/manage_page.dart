@@ -3,8 +3,10 @@ import 'dart:convert';
 import 'package:file_picker/file_picker.dart';
 import 'package:intl/intl.dart';
 import 'package:material_ui/material_ui.dart';
+import 'package:sifang_ledger/data/ledger_repository.dart';
 import 'package:sifang_ledger/models/ledger_models.dart';
 import 'package:sifang_ledger/services/export_backup_service.dart';
+import 'package:sifang_ledger/services/src/validated_backup.dart';
 import 'package:sifang_ledger/state/ledger_controller.dart';
 import 'package:sifang_ledger/ui/pages/account_manage_page.dart';
 import 'package:sifang_ledger/ui/pages/auto_capture_settings_page.dart';
@@ -12,6 +14,15 @@ import 'package:sifang_ledger/ui/pages/bill_import_page.dart';
 import 'package:sifang_ledger/ui/pages/budget_settings_page.dart';
 import 'package:sifang_ledger/ui/pages/category_manage_page.dart';
 import 'package:sifang_ledger/ui/pages/payee_rules_page.dart';
+
+typedef _LedgerCounts = ({
+  int transactions,
+  int categories,
+  int accounts,
+  int budgets,
+  int rules,
+  int balanceCents,
+});
 
 /// 「管理」页面：预算设置、账户与分类管理、CSV 表格导出、本地整库备份与恢复
 class ManagePage extends StatefulWidget {
@@ -95,13 +106,57 @@ class _ManagePageState extends State<ManagePage> {
     }
   }
 
-  Future<void> _restoreBackup() async {
-    final confirmed = await showDialog<bool>(
+  Future<_LedgerCounts> _currentLedger() async {
+    final repo = widget.controller.repository;
+    final accounts = await repo.getAccountOverviews();
+    return (
+      transactions: accounts.fold<int>(0, (n, a) => n + a.transactionCount),
+      categories: (await repo.getCategories()).length,
+      accounts: accounts.length,
+      budgets: (await repo.getAllBudgets()).length,
+      rules: (await repo.getPayeeRules()).length,
+      balanceCents: accounts.fold<int>(0, (n, a) => n + a.currentBalanceCents),
+    );
+  }
+
+  Future<bool?> _confirmRestore(_LedgerCounts current, ValidatedBackup backup) {
+    return showDialog<bool>(
       context: context,
       builder: (ctx) => AlertDialog(
-        title: const Text('从备份文件恢复账本？'),
-        content: const Text(
-          '恢复成功后将用备份文件中的账单、分类、账户与预算替换当前数据。建议先导出一次当前备份以防万一。',
+        title: const Text('确认替换当前账本？'),
+        content: SingleChildScrollView(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              const Text('恢复将覆盖全部现有数据。建议先备份当前账本。'),
+              const SizedBox(height: 12),
+              const Text(
+                '当前账本 → 备份文件',
+                style: TextStyle(fontWeight: FontWeight.bold),
+              ),
+              Text('账单　${current.transactions} 笔 → ${backup.transactionCount} 笔'),
+              Text(
+                '余额　${MoneyFormat.formatCurrency(current.balanceCents)}'
+                ' → ${MoneyFormat.formatCurrency(backup.balanceCents)}',
+              ),
+              Text('账户　${current.accounts} 个 → ${backup.accountCount} 个'),
+              Text('分类　${current.categories} 个 → ${backup.categoryCount} 个'),
+              Text('预算　${current.budgets} 项 → ${backup.budgetCount} 项'),
+              Text('私人规则　${current.rules} 条 → ${backup.ruleCount} 条'),
+              if (!backup.includesRules ||
+                  (current.rules > 0 && backup.ruleCount == 0)) ...[
+                const SizedBox(height: 12),
+                Text(
+                  [
+                    if (!backup.includesRules) '旧备份未包含私人规则。',
+                    if (current.rules > 0) '恢复后，现有 ${current.rules} 条规则将被清空。',
+                  ].join(),
+                  style: TextStyle(color: Theme.of(ctx).colorScheme.error),
+                ),
+              ],
+            ],
+          ),
         ),
         actions: [
           TextButton(
@@ -110,14 +165,17 @@ class _ManagePageState extends State<ManagePage> {
           ),
           FilledButton(
             onPressed: () => Navigator.of(ctx).pop(true),
-            child: const Text('选择备份文件'),
+            child: const Text('确认替换'),
           ),
         ],
       ),
     );
-    if (confirmed != true || !mounted) return;
+  }
 
+  Future<void> _restoreBackup() async {
+    if (_busy) return;
     setState(() => _busy = true);
+    var restored = false;
     try {
       final files = await FilePicker.pickFiles(
         dialogTitle: '选择私房记账 JSON 备份文件',
@@ -127,25 +185,46 @@ class _ManagePageState extends State<ManagePage> {
       if (files.isEmpty || !mounted) return;
 
       final bytes = await files.first.readAsBytes();
-      final jsonText = utf8.decode(bytes);
-      final result = await ExportBackupService.restoreFromBackupJson(
+      if (!mounted) return;
+      final backup = ValidatedBackup.parse(utf8.decode(bytes));
+      final repo = widget.controller.repository;
+      final preview = await LedgerRestorePoint.capture(repo);
+      if (!mounted) return;
+      final current = await _currentLedger();
+      if (!mounted) return;
+      final confirmed = await _confirmRestore(current, backup);
+      if (confirmed != true || !mounted) return;
+
+      restored = await backup.restoreInto(
         widget.controller.repository,
-        jsonText,
+        preview: preview,
       );
+      if (!mounted) return;
+      if (!restored) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('当前账本已变化，已取消恢复。请重新预览后再确认。')),
+        );
+        return;
+      }
       await widget.controller.refresh();
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(
             content: Text(
-              '恢复成功：共还原 ${result.transactionCount} 笔账单、${result.categoryCount} 个分类、${result.accountCount} 个账户',
+              '已恢复 ${backup.transactionCount} 笔账单和 ${backup.ruleCount} 条私人规则',
             ),
           ),
         );
       }
     } catch (e) {
       if (mounted) {
+        final message = restored
+            ? '账本已恢复，页面刷新失败。请重新打开应用，无需重复恢复。'
+            : e is FormatException
+                ? '无法恢复：${e.message}'
+                : '恢复失败，请检查文件和可用空间';
         ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text('恢复失败：$e')),
+          SnackBar(content: Text(message)),
         );
       }
     } finally {
@@ -379,7 +458,7 @@ class _ManagePageState extends State<ManagePage> {
                   enabled: !_busy,
                   leading: const Icon(Icons.backup_outlined),
                   title: const Text('生成本地整库备份（JSON）'),
-                  subtitle: const Text('含账单、分类、账户和预算，换手机前存一份'),
+                  subtitle: const Text('含账单、分类、账户、预算和私人规则'),
                   trailing: const Icon(Icons.ios_share_rounded, size: 20),
                   onTap: _exportBackup,
                 ),
@@ -388,7 +467,7 @@ class _ManagePageState extends State<ManagePage> {
                   enabled: !_busy,
                   leading: const Icon(Icons.restore_rounded),
                   title: const Text('从本地备份文件恢复'),
-                  subtitle: const Text('自动校验文件合法性，防止误导入损坏文件'),
+                  subtitle: const Text('选择文件后先校验并预览，确认后替换当前账本'),
                   trailing: const Icon(Icons.folder_open_rounded, size: 20),
                   onTap: _restoreBackup,
                 ),

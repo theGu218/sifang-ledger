@@ -7,6 +7,7 @@ import 'package:path_provider/path_provider.dart';
 import 'package:share_plus/share_plus.dart';
 import 'package:sifang_ledger/data/ledger_repository.dart';
 import 'package:sifang_ledger/models/ledger_models.dart';
+import 'package:sifang_ledger/services/src/validated_backup.dart';
 
 /// 备份恢复结果统计
 class BackupRestoreResult {
@@ -25,8 +26,8 @@ class BackupRestoreResult {
 
 /// CSV 表格导出与本地整库 JSON 备份恢复服务（纯本地离线运行）
 class ExportBackupService {
-  static const String backupAppTag = 'sifang_ledger';
-  static const int backupSchemaVersion = 1;
+  static const String backupAppTag = ValidatedBackup.appTag;
+  static const int backupSchemaVersion = ValidatedBackup.schemaVersion;
 
   /// 将账单明细构建为带 UTF-8 BOM 的 CSV 文本（Windows Excel 双击直接打开不乱码）
   static String buildCsv(List<TransactionDetail> details) {
@@ -96,90 +97,13 @@ class ExportBackupService {
     ILedgerRepository repo,
     String jsonText,
   ) async {
-    final dynamic decoded;
-    try {
-      // 兼容可能带 UTF-8 BOM 的文本
-      final cleaned =
-          jsonText.startsWith('\uFEFF') ? jsonText.substring(1) : jsonText;
-      decoded = jsonDecode(cleaned);
-    } catch (_) {
-      throw const FormatException('文件不是有效的 JSON 格式');
-    }
-
-    if (decoded is! Map<String, dynamic>) {
-      throw const FormatException('备份文件顶层结构无效');
-    }
-    if (decoded['app'] != backupAppTag) {
-      throw const FormatException('该文件不是「私房记账」导出的备份文件');
-    }
-    final version = decoded['schemaVersion'];
-    if (version is! int || version > backupSchemaVersion) {
-      throw const FormatException('不支持的备份文件版本，请升级应用后再试');
-    }
-
-    final rawCategories = decoded['categories'];
-    final rawAccounts = decoded['accounts'];
-    final rawBudgets = decoded['budgets'];
-    final rawTransactions = decoded['transactions'];
-
-    if (rawCategories is! List ||
-        rawAccounts is! List ||
-        rawBudgets is! List ||
-        rawTransactions is! List) {
-      throw const FormatException('备份文件缺少必要数据表');
-    }
-
-    final categories = rawCategories
-        .map((e) => LedgerCategory.fromMap(Map<String, Object?>.from(e as Map)))
-        .toList();
-    final accounts = rawAccounts
-        .map((e) => LedgerAccount.fromMap(Map<String, Object?>.from(e as Map)))
-        .toList();
-    final budgets = rawBudgets
-        .map((e) => LedgerBudget.fromMap(Map<String, Object?>.from(e as Map)))
-        .toList();
-    final transactions = rawTransactions
-        .map(
-          (e) => LedgerTransaction.fromMap(Map<String, Object?>.from(e as Map)),
-        )
-        .toList();
-
-    if (categories.isEmpty || accounts.isEmpty) {
-      throw const FormatException('备份文件中的分类或账户为空，已取消恢复');
-    }
-
-    final catIds = categories.map((c) => c.id).whereType<int>().toSet();
-    final accIds = accounts.map((a) => a.id).whereType<int>().toSet();
-    for (final tx in transactions) {
-      if (!catIds.contains(tx.categoryId) || !accIds.contains(tx.accountId)) {
-        throw const FormatException('备份文件存在损坏的分类或账户关联，已取消恢复');
-      }
-      if (tx.amountCents <= 0) {
-        throw const FormatException('备份文件包含非法金额记录，已取消恢复');
-      }
-    }
-
-    final rawPayeeRules = decoded['payeeRules'];
-    final payeeRules = rawPayeeRules is List
-        ? rawPayeeRules
-            .map((e) => PayeeRule.fromMap(Map<String, Object?>.from(e as Map)))
-            .where((r) => catIds.contains(r.categoryId))
-            .toList()
-        : const <PayeeRule>[];
-
-    await repo.replaceAllData(
-      categories: categories,
-      accounts: accounts,
-      transactions: transactions,
-      budgets: budgets,
-      payeeRules: payeeRules,
-    );
-
+    final backup = ValidatedBackup.parse(jsonText);
+    await backup.restoreInto(repo);
     return BackupRestoreResult(
-      categoryCount: categories.length,
-      accountCount: accounts.length,
-      budgetCount: budgets.length,
-      transactionCount: transactions.length,
+      categoryCount: backup.categoryCount,
+      accountCount: backup.accountCount,
+      budgetCount: backup.budgetCount,
+      transactionCount: backup.transactionCount,
     );
   }
 

@@ -1,0 +1,14 @@
+name: sifang_sqlite_tests
+publish_to: none
+environment:
+  sdk: ^3.14.3
+
+# 本机测试独立解析依赖，避免 sqlite3 的原生构建钩子将测试库打进 APK。
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+  flutter_lints: ^6.0.0
+  path: ^1.9.1
+  sifang_ledger:
+    path: ../..
+  sqflite_common_ffi: ^2.4.8

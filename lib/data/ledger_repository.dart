@@ -1,8 +1,11 @@
+import 'package:flutter/foundation.dart' show listEquals;
 import 'package:sifang_ledger/data/app_database.dart';
 import 'package:sifang_ledger/data/default_seed.dart';
 import 'package:sifang_ledger/data/ledger_analytics.dart';
 import 'package:sifang_ledger/models/ledger_models.dart';
 import 'package:sqflite/sqflite.dart';
+
+part 'src/ledger_restore_point.dart';
 
 /// 记账数据仓储抽象接口（生产环境使用 SQLite 实现，测试环境可使用内存实现）
 abstract class ILedgerRepository {
@@ -265,7 +268,7 @@ class LedgerRepository implements ILedgerRepository {
     final db = await _db;
     await db.update(
       'transactions',
-      tx.toMap(),
+      tx.copyWith(updatedAt: DateTime.now()).toMap(),
       where: 'id = ?',
       whereArgs: [tx.id],
     );
@@ -496,11 +499,32 @@ class LedgerRepository implements ILedgerRepository {
     required List<LedgerBudget> budgets,
     List<PayeeRule> payeeRules = const [],
   }) async {
+    await _restore(
+      categories: categories,
+      accounts: accounts,
+      transactions: transactions,
+      budgets: budgets,
+      payeeRules: payeeRules,
+    );
+  }
+
+  Future<bool> _restore({
+    required List<LedgerCategory> categories,
+    required List<LedgerAccount> accounts,
+    required List<LedgerTransaction> transactions,
+    required List<LedgerBudget> budgets,
+    required List<PayeeRule> payeeRules,
+    _SqlRevision? expected,
+  }) async {
     if (categories.isEmpty || accounts.isEmpty) {
       throw ArgumentError('备份数据缺少必要分类或账户');
     }
     final db = await _db;
-    await db.transaction((txn) async {
+    return db.transaction((txn) async {
+      // 获取写锁后再校验。复查和替换之间不能插入另一笔后台写入。
+      if (expected != null && expected != await _revision(db, txn)) {
+        return false;
+      }
       await txn.delete('transactions');
       await txn.delete('budgets');
       await txn.delete('payee_rules');
@@ -522,6 +546,7 @@ class LedgerRepository implements ILedgerRepository {
       for (final t in transactions) {
         await txn.insert('transactions', t.toMap());
       }
+      return true;
     });
   }
 }
@@ -677,7 +702,11 @@ class InMemoryLedgerRepository implements ILedgerRepository {
   Future<void> updateTransaction(LedgerTransaction tx) async {
     final idx = _transactions.indexWhere((t) => t.id == tx.id);
     if (idx != -1) {
-      _transactions[idx] = tx.copyWith(payee: tx.payee.trim(), note: tx.note.trim());
+      _transactions[idx] = tx.copyWith(
+        payee: tx.payee.trim(),
+        note: tx.note.trim(),
+        updatedAt: DateTime.now(),
+      );
     }
   }
 
@@ -894,5 +923,16 @@ class InMemoryLedgerRepository implements ILedgerRepository {
     _payeeRules
       ..clear()
       ..addAll(payeeRules);
+
+    // 与 SQLite 自增主键一致，恢复到另一份账本后不能重用已有编号。
+    int next(int current, Iterable<int?> ids) => ids.fold<int>(
+      current,
+      (value, id) => id != null && id >= value ? id + 1 : value,
+    );
+    _nextCategoryId = next(_nextCategoryId, categories.map((c) => c.id));
+    _nextAccountId = next(_nextAccountId, accounts.map((a) => a.id));
+    _nextTxId = next(_nextTxId, transactions.map((t) => t.id));
+    _nextBudgetId = next(_nextBudgetId, budgets.map((b) => b.id));
+    _nextRuleId = next(_nextRuleId, payeeRules.map((r) => r.id));
   }
 }
