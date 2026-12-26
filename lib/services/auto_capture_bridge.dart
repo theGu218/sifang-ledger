@@ -182,7 +182,7 @@ class AutoCaptureBridge {
     }
   }
 
-  /// 触发一次离线模拟悬浮窗测试（无需真实付款即可体验双模式悬浮窗与写入效果）
+  /// 用示例数据体验悬浮窗，不读取账本，也不保存交易或分类规则。
   static Future<bool> showTestOverlay({
     required String platformCode,
     required int amountCents,

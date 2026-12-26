@@ -115,13 +115,7 @@ class MainActivity : FlutterActivity() {
                         amountCents = amountCents,
                         payee = payee,
                     )
-                    val draft = NativeLedgerWriter.buildDraft(this, payment)
-                    if (draft == null) {
-                        result.success(false)
-                    } else {
-                        val shown = PaymentOverlayController.show(this, draft)
-                        result.success(shown)
-                    }
+                    result.success(PaymentOverlayController.showTestOverlay(this, payment))
                 }
 
                 "recognizeImageFile" -> {

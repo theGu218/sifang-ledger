@@ -1,0 +1,210 @@
+package io.github.thegu218.sifang_ledger
+
+import android.content.Context
+import android.database.sqlite.SQLiteDatabase
+import android.os.Looper
+import android.view.View
+import android.view.inspector.WindowInspector
+import java.util.concurrent.TimeUnit
+import org.junit.After
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Before
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.RuntimeEnvironment
+import org.robolectric.Shadows.shadowOf
+import org.robolectric.annotation.Config
+import org.robolectric.annotation.LooperMode
+import org.robolectric.shadows.ShadowSettings
+import org.robolectric.shadows.ShadowToast
+
+@RunWith(RobolectricTestRunner::class)
+@Config(manifest = Config.NONE, sdk = [34])
+@LooperMode(LooperMode.Mode.PAUSED)
+class PaymentOverlayControllerTest {
+    private val context: Context = RuntimeEnvironment.getApplication()
+    private val main = shadowOf(Looper.getMainLooper())
+    private val payment = NativeParsedPayment(
+        platformCode = "alipay",
+        platformLabel = "支付宝",
+        preferredAccountName = "支付宝",
+        typeCode = "expense",
+        amountCents = 1550,
+        payee = "二食堂麻辣烫",
+    )
+    private lateinit var db: SQLiteDatabase
+
+    @Before
+    fun setUp() {
+        ShadowSettings.setCanDrawOverlays(true)
+        AutoCapturePrefs.setCountdownSeconds(context, 3)
+        db = context.openOrCreateDatabase("overlay-test.db", Context.MODE_PRIVATE, null)
+        AutoCapturePrefs.setDbPath(context, db.path)
+        // 与旧版写入器交互的最小测试账本，刻意保留同名商户的私人规则。
+        db.execSQL("CREATE TABLE categories(id INTEGER PRIMARY KEY, name, type, color_value, sort_order)")
+        db.execSQL("INSERT INTO categories VALUES (7, '餐饮', 'expense', 0, 1), (9, '零食', 'expense', 0, 2)")
+        db.execSQL("CREATE TABLE accounts(id INTEGER PRIMARY KEY, name, initial_balance_cents, sort_order)")
+        db.execSQL("INSERT INTO accounts VALUES (5, '支付宝', 20000, 1)")
+        db.execSQL("""
+            CREATE TABLE transactions(id INTEGER PRIMARY KEY, type, amount_cents, category_id,
+                account_id, payee, note, occurred_at, source, external_id, created_at, updated_at)
+        """.trimIndent())
+        db.execSQL("""
+            CREATE TABLE payee_rules(id INTEGER PRIMARY KEY, payee_keyword TEXT UNIQUE,
+                category_id, default_note, created_at)
+        """.trimIndent())
+        db.execSQL("INSERT INTO payee_rules VALUES (1, '二食堂麻辣烫', 9, '保留备注', 1)")
+    }
+
+    @After
+    fun tearDown() {
+        PaymentOverlayController.dismiss(context)
+        main.idle()
+        if (::db.isInitialized) db.close()
+    }
+
+    private data class LedgerState(val transactions: Int, val balance: Long, val rules: String)
+
+    private fun ledger(): LedgerState = db.rawQuery(
+        """
+        SELECT (SELECT count(*) FROM transactions),
+            initial_balance_cents - IFNULL((SELECT sum(amount_cents) FROM transactions
+                WHERE account_id = accounts.id), 0),
+            (SELECT group_concat(payee_keyword || '/' || category_id || '/' || default_note)
+                FROM (SELECT * FROM payee_rules ORDER BY id))
+        FROM accounts WHERE id = 5
+        """.trimIndent(), null,
+    ).use {
+        check(it.moveToFirst())
+        LedgerState(it.getInt(0), it.getLong(1), it.getString(2))
+    }
+
+    private fun showPreview(): View {
+        assertTrue(PaymentOverlayController.showTestOverlay(context, payment))
+        main.idle()
+        return WindowInspector.getGlobalWindowViews().single()
+    }
+
+    private fun showPayment(payee: String = payment.payee): View {
+        // 默认商户和金额与演示相同，不能靠匹配示例文案拦截真实付款。
+        val draft = checkNotNull(NativeLedgerWriter.buildDraft(context, payment.copy(payee = payee)))
+        assertTrue(PaymentOverlayController.show(context, draft))
+        main.idle()
+        return WindowInspector.getGlobalWindowViews().single()
+    }
+
+    private fun View.control(label: String): View {
+        val matches = arrayListOf<View>()
+        findViewsWithText(matches, label, View.FIND_VIEWS_WITH_TEXT)
+        return checkNotNull(matches.singleOrNull()) { "没有找到唯一的「$label」控件" }
+    }
+
+    private fun passCountdown() {
+        repeat(5) { main.idleFor(1, TimeUnit.SECONDS) }
+    }
+
+    @Test
+    fun previewCountdownLeavesLedgerUnchanged() {
+        val before = ledger()
+        val preview = showPreview()
+        passCountdown()
+        assertEquals(before, ledger())
+        assertTrue(preview !in WindowInspector.getGlobalWindowViews())
+    }
+
+    @Test
+    fun selectingCategoryAndRememberingInPreviewChangesNoRuleOrBalance() {
+        val before = ledger()
+        val preview = showPreview()
+        preview.control("其他").performClick()
+        preview.control("记住").performClick()
+        passCountdown()
+        assertTrue(preview in WindowInspector.getGlobalWindowViews())
+        preview.control("完成演示").performClick()
+        assertEquals(before, ledger())
+        assertTrue(preview !in WindowInspector.getGlobalWindowViews())
+        assertTrue(ShadowToast.getTextOfLatestToast().contains("未记账"))
+    }
+
+    @Test
+    fun previewCannotReplacePendingPayment() {
+        val before = ledger()
+        AutoCapturePrefs.setPopupMode(context, AutoCapturePrefs.MODE_MANUAL)
+        val real = showPayment()
+        val shown = PaymentOverlayController.showTestOverlay(context, payment)
+        passCountdown()
+        assertEquals(before, ledger())
+        assertTrue(real in WindowInspector.getGlobalWindowViews())
+        assertFalse(shown)
+        real.control("确认记账").performClick()
+        assertEquals(LedgerState(1, 18450, before.rules), ledger())
+    }
+
+    @Test
+    fun latePreviewActionsCannotCancelTheNextPaymentCountdown() {
+        val before = ledger()
+        val preview = showPreview()
+        val oldCategory = preview.control("其他")
+        val oldIgnore = preview.control("忽略")
+        val oldConfirm = preview.control("完成演示")
+        main.idleFor(1, TimeUnit.SECONDS)
+        val real = showPayment()
+        assertFalse(preview in WindowInspector.getGlobalWindowViews())
+        // 模拟窗口切换前已排队、切换后才执行的点击。
+        oldCategory.performClick()
+        oldIgnore.performClick()
+        oldConfirm.performClick()
+        assertTrue(real in WindowInspector.getGlobalWindowViews())
+        assertEquals(before, ledger())
+        passCountdown()
+        assertEquals(LedgerState(1, 18450, before.rules), ledger())
+    }
+
+    @Test
+    fun ignoringPreviewCancelsCountdownWithoutSaving() {
+        val before = ledger()
+        val preview = showPreview()
+        preview.control("忽略").performClick()
+        passCountdown()
+        assertTrue(preview !in WindowInspector.getGlobalWindowViews())
+        assertEquals(before, ledger())
+    }
+
+    @Test
+    fun manualPreviewNeedsNoInitializedLedger() {
+        val missing = context.getDatabasePath("not-initialized.db")
+        AutoCapturePrefs.setDbPath(context, missing.absolutePath)
+        AutoCapturePrefs.setPopupMode(context, AutoCapturePrefs.MODE_MANUAL)
+        val preview = showPreview()
+        passCountdown()
+        assertTrue(preview in WindowInspector.getGlobalWindowViews())
+        preview.control("完成演示").performClick()
+        assertTrue(ShadowToast.getTextOfLatestToast().contains("未记账"))
+        assertFalse(missing.exists())
+    }
+
+    @Test
+    fun previewRespectsDeniedOverlayPermission() {
+        val before = ledger()
+        ShadowSettings.setCanDrawOverlays(false)
+        assertFalse(PaymentOverlayController.showTestOverlay(context, payment))
+        passCountdown()
+        assertTrue(WindowInspector.getGlobalWindowViews().isEmpty())
+        assertEquals(before, ledger())
+    }
+
+    @Test
+    fun realConfirmationPersistsPaymentAndChosenRuleOnlyOnce() {
+        val real = showPayment("三食堂")
+        real.control("餐饮").performClick()
+        real.control("记住").performClick()
+        val confirm = real.control("确认记账")
+        confirm.performClick()
+        confirm.performClick()
+        passCountdown()
+        assertEquals(LedgerState(1, 18450, "二食堂麻辣烫/9/保留备注,三食堂/7/"), ledger())
+    }
+}

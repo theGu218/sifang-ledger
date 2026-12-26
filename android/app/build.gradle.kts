@@ -76,7 +76,15 @@ flutter {
     source = "../.."
 }
 
+// 让 Robolectric 的原生 SQLite 库避开 Windows 用户目录中的非 ASCII 字符。
+tasks.withType<Test>().configureEach {
+    systemProperty("java.io.tmpdir", temporaryDir.absolutePath)
+}
+
 dependencies {
     // 内置离线中文 OCR 模型（Bundled，纯本地推理无需联网下载模型）
     implementation("com.google.mlkit:text-recognition-chinese:16.0.1")
+
+    testImplementation("junit:junit:4.13.2")
+    testImplementation("org.robolectric:robolectric:4.18.1")
 }

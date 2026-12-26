@@ -64,6 +64,10 @@ jobs:
       - name: 云端构建 Android Release APK
         run: flutter build apk --release
 
+      - name: 运行 Android 原生单元测试
+        working-directory: android
+        run: ./gradlew :app:testDebugUnitTest
+
       - name: 隐私门禁：检查 Release 清单不含 INTERNET 联网权限
         run: |
           MANIFEST=$(find build/app/intermediates/merged_manifests/release -name "AndroidManifest.xml" | head -n 1)

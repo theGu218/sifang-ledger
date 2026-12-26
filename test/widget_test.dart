@@ -150,5 +150,14 @@ void main() {
       scrollable: settingsScroll,
     );
     expect(originGuide, findsOneWidget);
+
+    final preview = find.text('演示悬浮窗（不入账、不保存规则）');
+    await tester.scrollUntilVisible(
+      preview,
+      250,
+      scrollable: settingsScroll,
+      maxScrolls: 6,
+    );
+    expect(preview, findsOneWidget);
   });
 }

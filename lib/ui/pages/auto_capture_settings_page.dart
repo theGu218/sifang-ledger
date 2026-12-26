@@ -196,7 +196,7 @@ class _AutoCaptureSettingsPageState extends State<AutoCaptureSettingsPage>
     if (!mounted) return;
     if (!ok) {
       ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('模拟弹窗未能拉起，请确认已授予悬浮窗权限')),
+        const SnackBar(content: Text('演示未能打开，请先处理已有弹窗并检查悬浮窗权限')),
       );
     } else {
       await Future<void>.delayed(const Duration(milliseconds: 500));
@@ -498,7 +498,7 @@ class _AutoCaptureSettingsPageState extends State<AutoCaptureSettingsPage>
                         FilledButton.tonalIcon(
                           onPressed: _triggerSimulatedOverlay,
                           icon: const Icon(Icons.layers_outlined),
-                          label: const Text('模拟弹一次悬浮确认窗（免真实付款测试）'),
+                          label: const Text('演示悬浮窗（不入账、不保存规则）'),
                         ),
                         const SizedBox(height: 10),
                         OutlinedButton.icon(

@@ -33,18 +33,58 @@ object PaymentOverlayController {
         return Build.VERSION.SDK_INT < Build.VERSION_CODES.M || Settings.canDrawOverlays(context)
     }
 
+    // 窗口只接收显示数据，只有真实付款入口持有账户和写账回调。
+    private class OverlayContent(
+        val payment: NativeParsedPayment,
+        val categories: List<NativeCategoryOption>,
+        val suggestedCategoryId: Long,
+        val details: String,
+        val save: ((categoryId: Long, remember: Boolean) -> Boolean)?,
+    )
+
+    internal fun showTestOverlay(context: Context, payment: NativeParsedPayment): Boolean {
+        val examples = listOf(
+            NativeCategoryOption(1, "餐饮", 0),
+            NativeCategoryOption(2, "零食饮品", 0),
+            NativeCategoryOption(3, "其他", 0),
+        )
+        return present(context.applicationContext, OverlayContent(
+            payment = payment,
+            categories = examples,
+            suggestedCategoryId = examples.first().id,
+            details = "不入账，不保存分类规则",
+            save = null,
+        ))
+    }
+
     fun show(context: Context, draft: NativeAutoDraft): Boolean {
         val appContext = context.applicationContext
+        return present(appContext, OverlayContent(
+            payment = draft.payment,
+            categories = draft.categories,
+            suggestedCategoryId = draft.suggestedCategoryId,
+            details = "${draft.classifyReason} · ${draft.accountName}",
+            save = { categoryId, remember ->
+                NativeLedgerWriter.saveTransaction(appContext, draft, categoryId, remember)
+            },
+        ))
+    }
+
+    private fun present(appContext: Context, content: OverlayContent): Boolean {
         if (!canDrawOverlays(appContext)) {
             AutoCapturePrefs.addLog("未授予悬浮窗权限，无法弹出确认窗")
             return false
         }
 
-        mainHandler.post {
+        fun presentOnMainThread(): Boolean {
+            // 真实付款可替换演示，演示不能挤掉等待确认的付款。
+            if (content.save == null && currentView != null) return false
             dismissInternal(appContext)
-            showOnMainThread(appContext, draft)
+            return showOnMainThread(appContext, content)
         }
-        return true
+
+        if (Looper.myLooper() == Looper.getMainLooper()) return presentOnMainThread()
+        return mainHandler.post { presentOnMainThread() }
     }
 
     fun dismiss(context: Context) {
@@ -65,19 +105,24 @@ object PaymentOverlayController {
         }
     }
 
-    private fun showOnMainThread(context: Context, draft: NativeAutoDraft) {
+    private fun showOnMainThread(context: Context, draft: OverlayContent): Boolean {
         fun dp(v: Int): Int = TypedValue.applyDimension(
             TypedValue.COMPLEX_UNIT_DIP,
             v.toFloat(),
             context.resources.displayMetrics,
         ).toInt()
 
+        val preview = draft.save == null
+        val confirmLabel = if (preview) "完成演示" else "确认记账"
         val popupMode = AutoCapturePrefs.getPopupMode(context)
         var remainingSeconds = AutoCapturePrefs.getCountdownSeconds(context)
         var countdownPaused = (popupMode == AutoCapturePrefs.MODE_MANUAL)
         var chosenCategoryId = draft.suggestedCategoryId
         var rememberRule = false
 
+        val wrapper = LinearLayout(context).apply {
+            setPadding(dp(14), 0, dp(14), 0)
+        }
         val root = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(16), dp(14), dp(16), dp(14))
@@ -95,7 +140,7 @@ object PaymentOverlayController {
             gravity = Gravity.CENTER_VERTICAL
         }
         val badgeText = TextView(context).apply {
-            text = "私房记账 · ${draft.payment.platformLabel}识别"
+            text = if (preview) "${draft.payment.platformLabel}演示" else "私房记账 · ${draft.payment.platformLabel}识别"
             setTextColor(Color.parseColor("#1D5C4E"))
             textSize = 12f
             setTypeface(typeface, Typeface.BOLD)
@@ -106,7 +151,7 @@ object PaymentOverlayController {
             }
         }
         val reasonText = TextView(context).apply {
-            text = "  ${draft.classifyReason} · ${draft.accountName}"
+            text = "  ${draft.details}"
             setTextColor(Color.parseColor("#6B7280"))
             textSize = 11f
         }
@@ -147,11 +192,11 @@ object PaymentOverlayController {
         lateinit var confirmBtn: TextView
 
         fun pauseCountdownIfActive() {
-            if (!countdownPaused) {
+            if (currentView === wrapper && !countdownPaused) {
                 countdownPaused = true
                 countdownRunnable?.let { mainHandler.removeCallbacks(it) }
                 countdownRunnable = null
-                confirmBtn.text = "确认记账"
+                confirmBtn.text = confirmLabel
             }
         }
 
@@ -204,7 +249,7 @@ object PaymentOverlayController {
         // 若识别出了收款方，提供一键记住到私人记忆本的勾选框
         if (draft.payment.payee.isNotBlank()) {
             val rememberBox = CheckBox(context).apply {
-                text = "记住「${draft.payment.payee}」的分类"
+                text = if (preview) "模拟记住分类" else "记住「${draft.payment.payee}」的分类"
                 setTextColor(Color.parseColor("#4B5563"))
                 textSize = 12f
                 setOnCheckedChangeListener { _, isChecked ->
@@ -223,18 +268,14 @@ object PaymentOverlayController {
         }
 
         fun doConfirmSave() {
+            if (currentView !== wrapper) return
             dismissInternal(context)
-            val saved = NativeLedgerWriter.saveTransaction(
-                context = context,
-                draft = draft,
-                chosenCategoryId = chosenCategoryId,
-                rememberPayeeRule = rememberRule,
-            )
+            val saved = draft.save?.invoke(chosenCategoryId, rememberRule)
             val catName = draft.categories.firstOrNull { it.id == chosenCategoryId }?.name ?: ""
-            val tip = if (saved) {
-                "私房记账已记入：$catName ¥${PaymentTextParser.formatYuan(draft.payment.amountCents)}"
-            } else {
-                "私房记账入库失败，请先打开一次应用初始化账本"
+            val tip = when (saved) {
+                null -> "演示结束，未记账，未保存分类规则"
+                true -> "私房记账已记入：$catName ¥${PaymentTextParser.formatYuan(draft.payment.amountCents)}"
+                false -> "私房记账入库失败，请先打开一次应用初始化账本"
             }
             Toast.makeText(context, tip, Toast.LENGTH_SHORT).show()
         }
@@ -254,13 +295,14 @@ object PaymentOverlayController {
                 LinearLayout.LayoutParams.WRAP_CONTENT,
             ).apply { rightMargin = dp(10) }
             setOnClickListener {
-                AutoCapturePrefs.addLog("用户手动忽略了该笔识别")
+                if (currentView !== wrapper) return@setOnClickListener
+                if (!preview) AutoCapturePrefs.addLog("用户手动忽略了该笔识别")
                 dismissInternal(context)
             }
         }
 
         confirmBtn = TextView(context).apply {
-            text = if (countdownPaused) "确认记账" else "确认记账 (${remainingSeconds}s)"
+            text = if (countdownPaused) confirmLabel else "$confirmLabel (${remainingSeconds}s)"
             setTextColor(Color.WHITE)
             textSize = 14f
             setTypeface(typeface, Typeface.BOLD)
@@ -296,16 +338,7 @@ object PaymentOverlayController {
             y = dp(46)
         }
 
-        val wrapper = LinearLayout(context).apply {
-            setPadding(dp(14), 0, dp(14), 0)
-            addView(
-                root,
-                LinearLayout.LayoutParams(
-                    LinearLayout.LayoutParams.MATCH_PARENT,
-                    LinearLayout.LayoutParams.WRAP_CONTENT,
-                ),
-            )
-        }
+        wrapper.addView(root, LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT)
 
         try {
             val wm = context.getSystemService(Context.WINDOW_SERVICE) as WindowManager
@@ -313,18 +346,18 @@ object PaymentOverlayController {
             currentView = wrapper
         } catch (e: Exception) {
             AutoCapturePrefs.addLog("添加悬浮窗失败: ${e.message}")
-            return
+            return false
         }
 
         if (!countdownPaused) {
             val tick = object : Runnable {
                 override fun run() {
-                    if (countdownPaused || currentView == null) return
+                    if (countdownPaused || currentView !== wrapper) return
                     remainingSeconds -= 1
                     if (remainingSeconds <= 0) {
                         doConfirmSave()
                     } else {
-                        confirmBtn.text = "确认记账 (${remainingSeconds}s)"
+                        confirmBtn.text = "$confirmLabel (${remainingSeconds}s)"
                         mainHandler.postDelayed(this, 1000L)
                     }
                 }
@@ -332,5 +365,6 @@ object PaymentOverlayController {
             countdownRunnable = tick
             mainHandler.postDelayed(tick, 1000L)
         }
+        return true
     }
 }
