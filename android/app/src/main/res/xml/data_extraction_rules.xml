@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Android 12+ 数据提取规则（dataExtractionRules）：
+     云备份与设备迁移两个通道均显式排除全部数据域，
+     本地账本、偏好与缓存绝不随系统备份或换机外传。 -->
+<data-extraction-rules>
+    <!-- 云备份：禁止上传任何本地数据 -->
+    <cloud-backup>
+        <!-- 数据库：本地账本 SQLite 数据 -->
+        <exclude domain="database" path="." />
+        <!-- 偏好设置：SharedPreferences 等应用配置 -->
+        <exclude domain="sharedpref" path="." />
+        <!-- 内部文件：缓存、截图临时文件与导出明文 -->
+        <exclude domain="file" path="." />
+        <!-- 外部私有文件 -->
+        <exclude domain="external" path="." />
+        <!-- 应用根目录下的其余文件 -->
+        <exclude domain="root" path="." />
+    </cloud-backup>
+    <!-- 设备迁移（换机直传）：同样禁止携带任何本地数据 -->
+    <device-transfer>
+        <exclude domain="database" path="." />
+        <exclude domain="sharedpref" path="." />
+        <exclude domain="file" path="." />
+        <exclude domain="external" path="." />
+        <exclude domain="root" path="." />
+    </device-transfer>
+</data-extraction-rules>

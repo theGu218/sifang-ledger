@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'package:material_ui/material_ui.dart';
 import 'package:sifang_ledger/services/auto_capture_bridge.dart';
+import 'package:sifang_ledger/services/temp_file_cleaner.dart';
 import 'package:sifang_ledger/state/ledger_controller.dart';
 import 'package:sifang_ledger/ui/pages/add_edit_transaction_page.dart';
 import 'package:sifang_ledger/ui/pages/auto_capture_settings_page.dart';
@@ -25,10 +26,12 @@ class HomeShell extends StatefulWidget {
 class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
   int _tabIndex = 0;
   StreamSubscription<String>? _sharedImageSub;
+  late final DateTime _launchTime;
 
   @override
   void initState() {
     super.initState();
+    _launchTime = DateTime.now();
     WidgetsBinding.instance.addObserver(this);
     widget.controller.refresh();
     _initSharedImageHandling();
@@ -51,7 +54,12 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
 
   void _initSharedImageHandling() {
     _sharedImageSub = AutoCaptureBridge.onSharedImagePath.listen((imagePath) {
-      if (!mounted) return;
+      // 同步登记活跃截图，防止启动清理并发删除刚抵达的分享图片
+      TempFileCleaner.trackActiveImage(imagePath);
+      if (!mounted) {
+        TempFileCleaner.untrackActiveImage(imagePath);
+        return;
+      }
       ScreenshotCaptureHelper.recognizePathAndOpenEntry(
         context: context,
         controller: widget.controller,
@@ -62,7 +70,26 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
 
     WidgetsBinding.instance.addPostFrameCallback((_) async {
       final pendingPath = await AutoCaptureBridge.consumePendingSharedImage();
-      if (pendingPath != null && mounted) {
+      if (pendingPath != null) {
+        TempFileCleaner.trackActiveImage(pendingPath);
+      }
+      // 清理上次启动前遗留的旧截图、选图插件残留与过期导出副本，保护本次刚到达的分享图
+      unawaited(
+        TempFileCleaner.cleanupStaleTempFiles(
+          excludePaths: pendingPath != null ? {pendingPath} : const {},
+          imageModifiedBefore: _launchTime,
+        ).catchError(
+          (_) => const TempCleanupReport(
+            deletedImageCount: 0,
+            deletedExportCount: 0,
+          ),
+        ),
+      );
+      if (pendingPath != null) {
+        if (!mounted) {
+          TempFileCleaner.untrackActiveImage(pendingPath);
+          return;
+        }
         await ScreenshotCaptureHelper.recognizePathAndOpenEntry(
           context: context,
           controller: widget.controller,

@@ -196,20 +196,35 @@ class MainActivity : FlutterActivity() {
         if (channel != null) {
             channel.invokeMethod("onSharedImage", copiedPath)
         } else {
+            val previous = pendingSharedImagePath
+            if (previous != null && previous != copiedPath) {
+                runCatching { File(previous).delete() }
+            }
             pendingSharedImagePath = copiedPath
         }
     }
 
     private fun copyUriToTempCache(uri: Uri): String? {
+        val outFile = File(cacheDir, "shared_capture_${System.currentTimeMillis()}.img")
         return try {
-            val outFile = File(cacheDir, "shared_capture_${System.currentTimeMillis()}.img")
-            contentResolver.openInputStream(uri)?.use { input ->
+            val stream = contentResolver.openInputStream(uri)
+            if (stream == null) {
+                outFile.delete()
+                return null
+            }
+            stream.use { input ->
                 outFile.outputStream().use { output ->
                     input.copyTo(output)
                 }
             }
-            if (outFile.exists() && outFile.length() > 0) outFile.absolutePath else null
+            if (outFile.exists() && outFile.length() > 0) {
+                outFile.absolutePath
+            } else {
+                outFile.delete()
+                null
+            }
         } catch (e: Exception) {
+            runCatching { outFile.delete() }
             AutoCapturePrefs.addLog("读取分享截图失败")
             null
         }

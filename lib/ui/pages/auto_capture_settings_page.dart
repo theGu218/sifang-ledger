@@ -7,6 +7,7 @@ import 'package:path_provider/path_provider.dart';
 import 'package:sifang_ledger/models/ledger_models.dart';
 import 'package:sifang_ledger/services/auto_capture_bridge.dart';
 import 'package:sifang_ledger/services/payment_text_parser.dart';
+import 'package:sifang_ledger/services/temp_file_cleaner.dart';
 import 'package:sifang_ledger/state/ledger_controller.dart';
 import 'package:sifang_ledger/ui/pages/add_edit_transaction_page.dart';
 
@@ -31,10 +32,15 @@ class ScreenshotCaptureHelper {
         'ocr_pick_${DateTime.now().millisecondsSinceEpoch}.img',
       ),
     );
+    var handedToRecognizer = false;
     try {
       final bytes = await picked.readAsBytes();
+      // 读取完字节后立刻清除 file_picker 插件在 cache/file_picker 留下的私有截图副本
+      await TempFileCleaner.clearFilePickerTemporaryFiles();
+      TempFileCleaner.trackActiveImage(tempFile.path);
       await tempFile.writeAsBytes(bytes, flush: true);
       if (!context.mounted) return;
+      handedToRecognizer = true;
       await recognizePathAndOpenEntry(
         context: context,
         controller: controller,
@@ -42,24 +48,28 @@ class ScreenshotCaptureHelper {
         deleteAfterUse: true,
       );
     } catch (e) {
-      if (tempFile.existsSync()) {
-        tempFile.deleteSync();
-      }
+      await TempFileCleaner.clearFilePickerTemporaryFiles();
       if (context.mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(content: Text('读取图片失败：$e')),
         );
       }
+    } finally {
+      if (!handedToRecognizer) {
+        TempFileCleaner.safeDeleteFileSync(tempFile.path);
+        TempFileCleaner.untrackActiveImage(tempFile.path);
+      }
     }
   }
 
-  /// 对指定图片路径运行离线 OCR 并打开预填好的记一笔页面（完成后立即删除临时文件）
+  /// 对指定图片路径运行离线 OCR 并打开预填好的记一笔页面（OCR 完成瞬间即删除临时文件）
   static Future<void> recognizePathAndOpenEntry({
     required BuildContext context,
     required LedgerController controller,
     required String imagePath,
     bool deleteAfterUse = true,
   }) async {
+    TempFileCleaner.trackActiveImage(imagePath);
     final messenger = ScaffoldMessenger.of(context);
     messenger.showSnackBar(
       const SnackBar(
@@ -68,30 +78,9 @@ class ScreenshotCaptureHelper {
       ),
     );
 
+    final OcrRecognitionResult ocr;
     try {
-      final ocr = await AutoCaptureBridge.recognizeTextFromImageFile(imagePath);
-      if (!context.mounted) return;
-      messenger.hideCurrentSnackBar();
-
-      final parsed = PaymentTextParser.parse(
-        ocr.rawText,
-        requireSuccessSignal: false,
-      );
-      if (parsed == null) {
-        messenger.showSnackBar(
-          const SnackBar(content: Text('未在截图中识别到有效金额，请确认图片清晰或手动记一笔')),
-        );
-        return;
-      }
-
-      await Navigator.of(context).push(
-        MaterialPageRoute<bool>(
-          builder: (_) => AddEditTransactionPage(
-            controller: controller,
-            prefillEvent: parsed,
-          ),
-        ),
-      );
+      ocr = await AutoCaptureBridge.recognizeTextFromImageFile(imagePath);
     } catch (e) {
       if (context.mounted) {
         messenger.hideCurrentSnackBar();
@@ -99,18 +88,37 @@ class ScreenshotCaptureHelper {
           SnackBar(content: Text('离线识图失败：$e')),
         );
       }
+      return;
     } finally {
+      // 仅需识别文字，拿到结果或出错后立即销毁私有临时截图，不等待退出编辑页
       if (deleteAfterUse) {
-        final f = File(imagePath);
-        if (f.existsSync()) {
-          try {
-            f.deleteSync();
-          } catch (_) {
-            // 忽略临时文件清理失败
-          }
-        }
+        TempFileCleaner.safeDeleteFileSync(imagePath);
       }
+      TempFileCleaner.untrackActiveImage(imagePath);
     }
+
+    if (!context.mounted) return;
+    messenger.hideCurrentSnackBar();
+
+    final parsed = PaymentTextParser.parse(
+      ocr.rawText,
+      requireSuccessSignal: false,
+    );
+    if (parsed == null) {
+      messenger.showSnackBar(
+        const SnackBar(content: Text('未在截图中识别到有效金额，请确认图片清晰或手动记一笔')),
+      );
+      return;
+    }
+
+    await Navigator.of(context).push(
+      MaterialPageRoute<bool>(
+        builder: (_) => AddEditTransactionPage(
+          controller: controller,
+          prefillEvent: parsed,
+        ),
+      ),
+    );
   }
 }
 
@@ -222,10 +230,15 @@ class _AutoCaptureSettingsPageState extends State<AutoCaptureSettingsPage>
       );
       try {
         final bytes = await files.first.readAsBytes();
+        await TempFileCleaner.clearFilePickerTemporaryFiles();
+        TempFileCleaner.trackActiveImage(tempFile.path);
         await tempFile.writeAsBytes(bytes, flush: true);
         final ocr = await AutoCaptureBridge.recognizeTextFromImageFile(
           tempFile.path,
         );
+        // 识别拿到文字后立刻删除临时截图，不等待后续提示消失
+        TempFileCleaner.safeDeleteFileSync(tempFile.path);
+        TempFileCleaner.untrackActiveImage(tempFile.path);
         final parsed = PaymentTextParser.parse(
           ocr.rawText,
           requireSuccessSignal: false,
@@ -262,9 +275,9 @@ class _AutoCaptureSettingsPageState extends State<AutoCaptureSettingsPage>
           );
         }
       } finally {
-        if (tempFile.existsSync()) {
-          tempFile.deleteSync();
-        }
+        TempFileCleaner.safeDeleteFileSync(tempFile.path);
+        TempFileCleaner.untrackActiveImage(tempFile.path);
+        await TempFileCleaner.clearFilePickerTemporaryFiles();
       }
     } catch (e) {
       if (mounted) {

@@ -2,12 +2,11 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:intl/intl.dart';
-import 'package:path/path.dart' as p;
-import 'package:path_provider/path_provider.dart';
 import 'package:share_plus/share_plus.dart';
 import 'package:sifang_ledger/data/ledger_repository.dart';
 import 'package:sifang_ledger/models/ledger_models.dart';
 import 'package:sifang_ledger/services/src/validated_backup.dart';
+import 'package:sifang_ledger/services/temp_file_cleaner.dart';
 
 /// 备份恢复结果统计
 class BackupRestoreResult {
@@ -107,22 +106,24 @@ class ExportBackupService {
     );
   }
 
-  /// 将文本保存为临时文件并调起系统分享面板（可存本地文件管理或发到电脑）
+  /// 将文本保存至专属私有导出临时目录并调起系统分享面板（写入前自动清理旧导出，取消分享立即销毁副本）
   static Future<File> saveAndShareTextFile({
     required String fileName,
     required String content,
     required String mimeType,
     String? shareText,
   }) async {
-    final dir = await getTemporaryDirectory();
-    final file = File(p.join(dir.path, fileName));
+    final file = await TempFileCleaner.prepareExportFile(fileName: fileName);
     await file.writeAsBytes(utf8.encode(content), flush: true);
-    await SharePlus.instance.share(
+    final result = await SharePlus.instance.share(
       ShareParams(
         files: [XFile(file.path, mimeType: mimeType, name: fileName)],
         text: shareText,
       ),
     );
+    if (result.status == ShareResultStatus.dismissed) {
+      await TempFileCleaner.cleanupDismissedShareExport(file);
+    }
     return file;
   }
 }

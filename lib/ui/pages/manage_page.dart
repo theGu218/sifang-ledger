@@ -1,4 +1,5 @@
 import 'dart:convert';
+import 'dart:typed_data';
 
 import 'package:file_picker/file_picker.dart';
 import 'package:intl/intl.dart';
@@ -7,6 +8,7 @@ import 'package:sifang_ledger/data/ledger_repository.dart';
 import 'package:sifang_ledger/models/ledger_models.dart';
 import 'package:sifang_ledger/services/export_backup_service.dart';
 import 'package:sifang_ledger/services/src/validated_backup.dart';
+import 'package:sifang_ledger/services/temp_file_cleaner.dart';
 import 'package:sifang_ledger/state/ledger_controller.dart';
 import 'package:sifang_ledger/ui/pages/account_manage_page.dart';
 import 'package:sifang_ledger/ui/pages/auto_capture_settings_page.dart';
@@ -184,7 +186,12 @@ class _ManagePageState extends State<ManagePage> {
       );
       if (files.isEmpty || !mounted) return;
 
-      final bytes = await files.first.readAsBytes();
+      final Uint8List bytes;
+      try {
+        bytes = await files.first.readAsBytes();
+      } finally {
+        await TempFileCleaner.clearFilePickerTemporaryFiles();
+      }
       if (!mounted) return;
       final backup = ValidatedBackup.parse(utf8.decode(bytes));
       final repo = widget.controller.repository;
@@ -440,7 +447,7 @@ class _ManagePageState extends State<ManagePage> {
                   enabled: !_busy,
                   leading: const Icon(Icons.table_view_rounded),
                   title: Text('导出$ymLabel账单（CSV 表格）'),
-                  subtitle: const Text('电脑 Excel 直接打开不乱码'),
+                  subtitle: const Text('生成本地可读明文，Excel 直接打开不乱码，由你选择保存位置'),
                   trailing: const Icon(Icons.ios_share_rounded, size: 20),
                   onTap: () => _exportCsv(currentMonthOnly: true),
                 ),
@@ -449,7 +456,7 @@ class _ManagePageState extends State<ManagePage> {
                   enabled: !_busy,
                   leading: const Icon(Icons.download_for_offline_outlined),
                   title: const Text('导出全部历史账单（CSV 表格）'),
-                  subtitle: const Text('导出有史以来的所有收支明细'),
+                  subtitle: const Text('生成包含全部收支明细的本地可读明文，由你选择保存位置'),
                   trailing: const Icon(Icons.ios_share_rounded, size: 20),
                   onTap: () => _exportCsv(currentMonthOnly: false),
                 ),
@@ -458,7 +465,7 @@ class _ManagePageState extends State<ManagePage> {
                   enabled: !_busy,
                   leading: const Icon(Icons.backup_outlined),
                   title: const Text('生成本地整库备份（JSON）'),
-                  subtitle: const Text('含账单、分类、账户、预算和私人规则'),
+                  subtitle: const Text('生成本地可读明文（含账单、分类、账户、预算和规则），请妥善保管'),
                   trailing: const Icon(Icons.ios_share_rounded, size: 20),
                   onTap: _exportBackup,
                 ),

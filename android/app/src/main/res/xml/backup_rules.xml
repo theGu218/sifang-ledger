@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Android 11 及以下自动备份规则（fullBackupContent）：
+     本应用纯本地离线运行，显式排除全部数据域，
+     确保系统自动备份绝不上传本地账本、偏好与缓存。 -->
+<full-backup-content>
+    <!-- 数据库：本地账本 SQLite 数据 -->
+    <exclude domain="database" path="." />
+    <!-- 偏好设置：SharedPreferences 等应用配置 -->
+    <exclude domain="sharedpref" path="." />
+    <!-- 内部文件：缓存、截图临时文件与导出明文 -->
+    <exclude domain="file" path="." />
+    <!-- 外部私有文件 -->
+    <exclude domain="external" path="." />
+    <!-- 应用根目录下的其余文件 -->
+    <exclude domain="root" path="." />
+</full-backup-content>
