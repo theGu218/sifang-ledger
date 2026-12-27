@@ -190,5 +190,113 @@ internal object LedgerV2Schema {
             ON transactions(ledger_id, related_tx_id)
             """,
         )
+        db.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS source_links (
+                ledger_id TEXT NOT NULL,
+                id TEXT NOT NULL,
+                transaction_id TEXT,
+                source_kind TEXT NOT NULL CHECK (source_kind IN ('manual','bill_import','notification','window_text','ocr_image')),
+                platform TEXT NOT NULL DEFAULT '',
+                platform_account_scope TEXT NOT NULL DEFAULT '',
+                event_type TEXT NOT NULL CHECK (event_type IN ('payment','refund','transfer_out','transfer_in','fee')),
+                external_business_id TEXT NOT NULL DEFAULT '',
+                file_fingerprint TEXT NOT NULL DEFAULT '',
+                row_index INTEGER CHECK (row_index IS NULL OR row_index >= 0),
+                disposition TEXT NOT NULL CHECK (disposition IN ('active','voided','ignored')),
+                raw_status TEXT NOT NULL DEFAULT '',
+                created_at INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL,
+                PRIMARY KEY (ledger_id, id),
+                FOREIGN KEY (ledger_id) REFERENCES ledgers(ledger_id),
+                FOREIGN KEY (ledger_id, transaction_id) REFERENCES transactions(ledger_id, id)
+            )
+            """,
+        )
+        db.execSQL(
+            """
+            CREATE UNIQUE INDEX IF NOT EXISTS idx_v2_source_links_identity
+            ON source_links(ledger_id, platform, platform_account_scope, event_type, external_business_id)
+            WHERE external_business_id != ''
+            """,
+        )
+        db.execSQL(
+            """
+            CREATE UNIQUE INDEX IF NOT EXISTS idx_v2_source_links_file_row
+            ON source_links(ledger_id, file_fingerprint, row_index)
+            WHERE file_fingerprint != '' AND row_index IS NOT NULL
+            """,
+        )
+        db.execSQL(
+            """
+            CREATE INDEX IF NOT EXISTS idx_v2_source_links_tx
+            ON source_links(ledger_id, transaction_id)
+            """,
+        )
+        db.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS review_items (
+                ledger_id TEXT NOT NULL,
+                id TEXT NOT NULL,
+                kind TEXT NOT NULL CHECK (kind IN ('suspected_duplicate','missing_account','ambiguous_clue','refund_unmatched','voided_reappeared','status_conflict')),
+                status TEXT NOT NULL CHECK (status IN ('open','resolved_same','resolved_separate','resolved_posted','resolved_ignored','superseded')),
+                primary_tx_id TEXT,
+                candidate_tx_ids_json TEXT NOT NULL DEFAULT '[]',
+                clue_json TEXT NOT NULL DEFAULT '',
+                conflict_summary TEXT NOT NULL DEFAULT '',
+                record_version INTEGER NOT NULL DEFAULT 1 CHECK (record_version >= 1),
+                created_at INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL,
+                resolved_at INTEGER,
+                PRIMARY KEY (ledger_id, id),
+                FOREIGN KEY (ledger_id) REFERENCES ledgers(ledger_id),
+                FOREIGN KEY (ledger_id, primary_tx_id) REFERENCES transactions(ledger_id, id)
+            )
+            """,
+        )
+        db.execSQL(
+            """
+            CREATE INDEX IF NOT EXISTS idx_v2_review_items_status
+            ON review_items(ledger_id, status, kind, created_at)
+            """,
+        )
+        db.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS import_batches (
+                ledger_id TEXT NOT NULL,
+                id TEXT NOT NULL,
+                platform TEXT NOT NULL,
+                file_name TEXT NOT NULL,
+                file_fingerprint TEXT NOT NULL,
+                preview_revision INTEGER NOT NULL CHECK (preview_revision >= 0),
+                status TEXT NOT NULL CHECK (status IN ('staged','committed','canceled')),
+                total_rows INTEGER NOT NULL DEFAULT 0 CHECK (total_rows >= 0),
+                created_at INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL,
+                PRIMARY KEY (ledger_id, id),
+                FOREIGN KEY (ledger_id) REFERENCES ledgers(ledger_id)
+            )
+            """,
+        )
+        db.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS import_rows (
+                ledger_id TEXT NOT NULL,
+                id TEXT NOT NULL,
+                batch_id TEXT NOT NULL,
+                row_index INTEGER NOT NULL CHECK (row_index >= 0),
+                row_category TEXT NOT NULL,
+                selected INTEGER NOT NULL DEFAULT 0 CHECK (selected IN (0,1)),
+                normalized_json TEXT NOT NULL,
+                matched_tx_id TEXT,
+                reason TEXT NOT NULL DEFAULT '',
+                created_at INTEGER NOT NULL,
+                PRIMARY KEY (ledger_id, id),
+                UNIQUE (ledger_id, batch_id, row_index),
+                FOREIGN KEY (ledger_id, batch_id) REFERENCES import_batches(ledger_id, id),
+                FOREIGN KEY (ledger_id, matched_tx_id) REFERENCES transactions(ledger_id, id)
+            )
+            """,
+        )
     }
 }
