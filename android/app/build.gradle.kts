@@ -1,4 +1,5 @@
-import java.io.FileInputStream
+import java.nio.file.Files
+import java.nio.file.LinkOption
 import java.util.Properties
 
 plugins {
@@ -7,11 +8,36 @@ plugins {
     id("dev.flutter.flutter-gradle-plugin")
 }
 
+// -P 和 ORG_GRADLE_PROJECT_ 共用同一入口。配置阶段即拦截，不依赖任务名。
+val requireReleaseSigning = providers.gradleProperty("requireReleaseSigning")
+    .getOrElse("false").trim().lowercase().toBooleanStrictOrNull()
+    ?: throw GradleException("requireReleaseSigning 只能为 true 或 false。")
+val keystorePropertiesFile = rootProject.file(
+    providers.gradleProperty("releaseKeyPropertiesFile").getOrElse("key.properties")
+)
 val keystoreProperties = Properties()
-val keystorePropertiesFile = rootProject.file("key.properties")
-val hasReleaseKeystore = keystorePropertiesFile.exists()
-if (hasReleaseKeystore) {
-    FileInputStream(keystorePropertiesFile).use { keystoreProperties.load(it) }
+val releaseStoreFile = if (Files.notExists(keystorePropertiesFile.toPath(), LinkOption.NOFOLLOW_LINKS)) {
+    if (requireReleaseSigning) {
+        throw GradleException("已强制正式签名，但缺少签名配置文件（默认 android/key.properties），禁止回退到 debug 签名。")
+    }
+    null
+} else {
+    try {
+        keystorePropertiesFile.inputStream().use { keystoreProperties.load(it) }
+    } catch (e: Exception) {
+        throw GradleException("无法读取正式签名配置，请检查文件权限和 properties 格式。", e)
+    }
+    val missing = listOf("keyAlias", "keyPassword", "storeFile", "storePassword")
+        .filter { keystoreProperties.getProperty(it).isNullOrBlank() }
+    if (missing.isNotEmpty()) {
+        throw GradleException("正式签名配置缺少非空字段：${missing.joinToString()}。")
+    }
+    // storeFile 沿用 app 模块相对路径或绝对路径，与配置文件所在目录无关。
+    file(keystoreProperties.getProperty("storeFile")).also {
+        if (!it.isFile || !it.canRead()) {
+            throw GradleException("正式签名配置的 storeFile 不存在或不可读，请检查密钥库路径。")
+        }
+    }
 }
 
 android {
@@ -39,11 +65,11 @@ android {
     }
 
     signingConfigs {
-        if (hasReleaseKeystore) {
+        if (releaseStoreFile != null) {
             create("release") {
                 keyAlias = keystoreProperties.getProperty("keyAlias")
                 keyPassword = keystoreProperties.getProperty("keyPassword")
-                storeFile = file(keystoreProperties.getProperty("storeFile"))
+                storeFile = releaseStoreFile
                 storePassword = keystoreProperties.getProperty("storePassword")
             }
         }
@@ -51,8 +77,8 @@ android {
 
     buildTypes {
         release {
-            // 有专属正式密钥时使用永久固定签名（保障覆盖升级不断档）；开源拉取无密钥时自动回退 debug 签名
-            signingConfig = if (hasReleaseKeystore) {
+            // 只有未要求正式签名且配置文件缺失的开源试构建可以回退。
+            signingConfig = if (releaseStoreFile != null) {
                 signingConfigs.getByName("release")
             } else {
                 signingConfigs.getByName("debug")

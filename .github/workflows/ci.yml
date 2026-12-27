@@ -14,6 +14,9 @@ jobs:
   verify:
     name: 分析 · 测试 · 构建 APK · 零联网门禁
     runs-on: ubuntu-latest
+    env:
+      IS_RELEASE_TAG: ${{ startsWith(github.ref, 'refs/tags/v') }}
+      RELEASE_APK: build/app/outputs/flutter-apk/app-release.apk
 
     steps:
       - name: 检出代码
@@ -48,25 +51,46 @@ jobs:
       - name: 运行自动化测试
         run: flutter test
 
-      - name: 配置正式发布签名（如已设置 Repository Secrets）
+      - name: 检查并配置正式发布签名
+        shell: bash
         env:
           ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
           ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
           ANDROID_KEYSTORE_ALIAS: ${{ secrets.ANDROID_KEYSTORE_ALIAS }}
           ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
-          if [ -n "$ANDROID_KEYSTORE_BASE64" ]; then
-            printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 -d > android/app/release-keystore.jks
-            {
-              printf 'storePassword=%s\n' "$ANDROID_KEYSTORE_PASSWORD"
-              printf 'keyPassword=%s\n' "$ANDROID_KEY_PASSWORD"
-              printf 'keyAlias=%s\n' "$ANDROID_KEYSTORE_ALIAS"
-              printf 'storeFile=release-keystore.jks\n'
-            } > android/key.properties
-            echo "已启用专属永久 Release 签名。"
-          else
-            echo "未检测到签名 Secrets，回退默认测试签名构建。"
+          set -euo pipefail
+          missing=()
+          for key in ANDROID_KEYSTORE_BASE64 ANDROID_KEYSTORE_PASSWORD ANDROID_KEYSTORE_ALIAS ANDROID_KEY_PASSWORD; do
+            if [[ -z "${!key}" ]]; then
+              missing+=("$key")
+            elif [[ ! "${!key}" =~ [^[:space:]] ]]; then
+              echo "::error::$key 不能仅含空白字符。"
+              exit 1
+            fi
+          done
+          if [[ "$IS_RELEASE_TAG" == false && "${#missing[@]}" == 4 ]]; then
+            echo "RELEASE_SIGNING_ACTIVE=false" >> "$GITHUB_ENV"
+            echo "非发布标签且未配置签名，允许测试签名试构建。"
+            exit 0
           fi
+          if (( ${#missing[@]} )); then
+            echo "::error::发布标签或已配置部分签名时必须填齐四项 Secrets，缺少 ${missing[*]}"
+            exit 1
+          fi
+
+          umask 077
+          printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 -d > android/app/release-keystore.jks
+          {
+            printf 'storePassword=%s\n' "$ANDROID_KEYSTORE_PASSWORD"
+            printf 'keyPassword=%s\n' "$ANDROID_KEY_PASSWORD"
+            printf 'keyAlias=%s\n' "$ANDROID_KEYSTORE_ALIAS"
+            printf 'storeFile=release-keystore.jks\n'
+          } > android/key.properties
+          {
+            echo "RELEASE_SIGNING_ACTIVE=true"
+            echo "ORG_GRADLE_PROJECT_requireReleaseSigning=true"
+          } >> "$GITHUB_ENV"
 
       - name: 云端构建 Android Release APK
         run: flutter build apk --release
@@ -75,19 +99,108 @@ jobs:
         working-directory: android
         run: ./gradlew :app:testDebugUnitTest
 
-      - name: 隐私门禁：检查 Release 清单不含 INTERNET 联网权限
+      - name: 隐私门禁：检查合并清单、备份开关和成品 APK 权限
+        shell: bash
         run: |
-          MANIFEST=$(find build/app/intermediates/merged_manifests/release -name "AndroidManifest.xml" | head -n 1)
-          if [ -z "$MANIFEST" ]; then
-            echo "未找到合并后的 Release AndroidManifest.xml"
+          set -euo pipefail
+          python3 - <<'PY'
+          from pathlib import Path
+          import xml.etree.ElementTree as ET
+
+          manifests = list(Path("build/app/intermediates/merged_manifests/release").rglob("AndroidManifest.xml"))
+          if not manifests:
+              raise SystemExit("未找到合并后的 Release AndroidManifest.xml")
+          android = "{http://schemas.android.com/apk/res/android}"
+          forbidden = {"android.permission.INTERNET", "android.permission.ACCESS_NETWORK_STATE"}
+          for path in manifests:
+              root = ET.parse(path).getroot()
+              for node in root:
+                  if node.tag.startswith("uses-permission") and node.get(android + "name") in forbidden:
+                      raise SystemExit(f"{path} 含禁止权限 {node.get(android + 'name')}")
+              app = root.find("application")
+              if app is None or app.get(android + "allowBackup") != "false":
+                  raise SystemExit(f'{path} 未显式设置 android:allowBackup="false"')
+          PY
+
+          tools=""
+          for sdk in "${ANDROID_HOME:-}" "${ANDROID_SDK_ROOT:-}"; do
+            [[ -n "$sdk" && -d "$sdk/build-tools" ]] || continue
+            tools=$(find "$sdk/build-tools" -mindepth 1 -maxdepth 1 -type d -name '[0-9]*' | sort -V | tail -n 1)
+            [[ -z "$tools" ]] || break
+          done
+          if [[ -z "$tools" || ! -x "$tools/aapt2" || ! -x "$tools/apksigner" ]]; then
+            echo "::error::未在最新 Android SDK build-tools 中找到可执行的 aapt2 和 apksigner。"
             exit 1
           fi
-          echo "正在检查清单：$MANIFEST"
-          if grep -q "android.permission.INTERNET" "$MANIFEST"; then
-            echo "隐私门禁失败：Release APK 中检测到 INTERNET 联网权限！"
+          echo "BUILD_TOOLS_DIR=$tools" >> "$GITHUB_ENV"
+          permissions=$("$tools/aapt2" dump permissions "$RELEASE_APK")
+          if [[ -z "$permissions" || "$permissions" =~ android\.permission\.(INTERNET|ACCESS_NETWORK_STATE) ]]; then
+            echo "::error::成品 APK 权限输出为空或含 INTERNET / ACCESS_NETWORK_STATE。"
             exit 1
           fi
-          echo "隐私门禁通过：Release APK 零联网权限。"
+          xmltree=$("$tools/aapt2" dump xmltree "$RELEASE_APK" --file AndroidManifest.xml)
+          XMLTREE="$xmltree" python3 - <<'PY'
+          import os, re
+
+          lines = os.environ.get("XMLTREE", "").splitlines()
+          app_indent = None
+          allow_backup_false = False
+          for line in lines:
+              m_elem = re.match(r'^(\s*)E:\s+(\S+)', line)
+              if m_elem:
+                  indent = len(m_elem.group(1))
+                  tag = m_elem.group(2)
+                  if app_indent is None:
+                      if tag == "application":
+                          app_indent = indent
+                  else:
+                      # 离开 application 直接属性区（进入子元素或回到同级/外层）
+                      break
+                  continue
+              if app_indent is not None:
+                  if re.search(
+                      r'A:\s+http://schemas\.android\.com/apk/res/android:allowBackup(?:\(0x[0-9a-fA-F]+\))?=(?:false|\(type 0x12\)0x0)\s*$',
+                      line,
+                  ):
+                      allow_backup_false = True
+                      break
+          if not allow_backup_false:
+              raise SystemExit('成品 APK 二进制清单未在 application 上显式设置 android:allowBackup="false"')
+          PY
+          echo "合并清单和成品 APK 隐私检查通过。"
+
+      - name: 核验成品 APK 签名和发布证书
+        shell: bash
+        env:
+          ANDROID_RELEASE_CERT_SHA256: ${{ secrets.ANDROID_RELEASE_CERT_SHA256 }}
+        run: |
+          set -euo pipefail
+          certs=$("$BUILD_TOOLS_DIR/apksigner" verify --verbose --print-certs "$RELEASE_APK")
+          if [[ "$RELEASE_SIGNING_ACTIVE" == true || "$IS_RELEASE_TAG" == true ]]; then
+            dns=$(grep -E '^Signer #[0-9]+ certificate DN: .+' <<< "$certs") || {
+              echo "::error::无法识别 APK 签名证书 DN。"
+              exit 1
+            }
+            if grep -qi 'Android Debug' <<< "$dns"; then
+              echo "::error::正式发布禁止使用 Android Debug 证书。"
+              exit 1
+            fi
+            if [[ -n "$ANDROID_RELEASE_CERT_SHA256" ]]; then
+              expected=${ANDROID_RELEASE_CERT_SHA256//[ :]/}
+              actual=$(sed -nE 's/^Signer #[0-9]+ certificate SHA-256 digest: (.*)$/\1/p' <<< "$certs")
+              actual=${actual//[ :]/}
+              if [[ ! "$expected" =~ ^[[:xdigit:]]{64}$ || "${actual,,}" != "${expected,,}" ]]; then
+                echo "::error::发布证书 SHA-256 缺失、格式错误或与预期不符。"
+                exit 1
+              fi
+            elif [[ "$IS_RELEASE_TAG" == true ]]; then
+              echo "::error::正式标签发布必须配置 ANDROID_RELEASE_CERT_SHA256 以锁定固定签名证书指纹。"
+              exit 1
+            else
+              echo "::notice::尚未配置 ANDROID_RELEASE_CERT_SHA256；推送 v* 正式发布标签前需补齐该 Secret。"
+            fi
+          fi
+          echo "成品 APK 签名核验通过。"
 
       - name: 上传 APK 构建产物（每次提交均可下载）
         uses: actions/upload-artifact@v4
@@ -97,7 +210,7 @@ jobs:
           retention-days: 30
 
       - name: 自动发布里程碑 GitHub Release 与 APK
-        if: startsWith(github.ref, 'refs/tags/v')
+        if: startsWith(github.ref, 'refs/tags/v') && env.RELEASE_SIGNING_ACTIVE == 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
