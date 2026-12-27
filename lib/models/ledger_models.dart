@@ -69,6 +69,20 @@ class MoneyFormat {
     return total > 0 ? total : null;
   }
 
+  /// 解析非负期初余额（元）为分。留空视为零，格式错误或溢出返回 null。
+  static int? parseNonNegativeYuanToCents(String raw) {
+    final text = raw.trim();
+    if (text.isEmpty) return 0;
+    final match = RegExp(
+      r'^(\d+|\d{1,3}(?:,\d{3})+)(?:\.(\d{1,2}))?$',
+    ).firstMatch(text);
+    if (match == null) return null;
+    final yuan = match.group(1)!.replaceAll(',', '');
+    final fen = (match.group(2) ?? '').padRight(2, '0');
+    // 直接解析完整的分值，避免先乘 100 产生整数回绕。
+    return int.tryParse('$yuan$fen');
+  }
+
   /// 生成年月标识（如 2026-12）
   static String yearMonthKey(int year, int month) {
     return '$year-${month.toString().padLeft(2, '0')}';
@@ -199,6 +213,38 @@ class LedgerAccount {
       isDefault: ((map['is_default'] as int?) ?? 0) == 1,
     );
   }
+}
+
+/// 删除账户的影响。流水迁往接收账户，原期初余额不会随之转入。
+class AccountDeleteImpact {
+  const AccountDeleteImpact({
+    required this.account,
+    required this.fallbackAccount,
+    required this.migratedTransactionCount,
+    required this.lostInitialBalanceCents,
+  });
+
+  final LedgerAccount account;
+  final LedgerAccount fallbackAccount;
+  final int migratedTransactionCount;
+  final int lostInitialBalanceCents;
+}
+
+/// 删除分类的影响。流水迁往同类型分类，关联的分类预算和私人规则会被删除。
+class CategoryDeleteImpact {
+  const CategoryDeleteImpact({
+    required this.category,
+    required this.fallbackCategory,
+    required this.migratedTransactionCount,
+    required this.deletedBudgetCount,
+    required this.deletedRuleCount,
+  });
+
+  final LedgerCategory category;
+  final LedgerCategory fallbackCategory;
+  final int migratedTransactionCount;
+  final int deletedBudgetCount;
+  final int deletedRuleCount;
 }
 
 /// 账单流水模型

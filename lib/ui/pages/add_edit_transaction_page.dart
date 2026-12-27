@@ -191,12 +191,14 @@ class _AddEditTransactionPageState extends State<AddEditTransactionPage> {
       }
 
       if (_rememberPayeeRule && _payeeCtrl.text.trim().isNotEmpty) {
-        await widget.controller.upsertPayeeRule(
+        await widget.controller.repository.upsertPayeeRule(
           PayeeRule(
             payeeKeyword: _payeeCtrl.text.trim(),
             categoryId: _selectedCategoryId!,
           ),
+          preserveExistingDefaultNote: true,
         );
+        await widget.controller.refresh();
       }
       if (mounted) {
         Navigator.of(context).pop(true);

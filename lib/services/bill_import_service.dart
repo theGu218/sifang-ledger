@@ -336,6 +336,7 @@ class BillImportService {
               payeeKeyword: kw,
               categoryId: c.selectedCategoryId,
             ),
+            preserveExistingDefaultNote: true,
           );
           savedRuleCount++;
         }

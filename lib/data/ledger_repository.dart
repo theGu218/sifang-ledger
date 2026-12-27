@@ -12,11 +12,15 @@ abstract class ILedgerRepository {
   Future<List<LedgerCategory>> getCategories({TransactionType? type});
   Future<int> addCategory(LedgerCategory category);
   Future<void> updateCategory(LedgerCategory category);
+  Future<CategoryDeleteImpact?> previewDeleteCategory(int categoryId);
+  Future<bool> deleteCategoryIfMatches(CategoryDeleteImpact expected);
   Future<void> deleteCategory(int categoryId);
 
   Future<List<LedgerAccount>> getAccounts();
   Future<int> addAccount(LedgerAccount account);
   Future<void> updateAccount(LedgerAccount account);
+  Future<AccountDeleteImpact?> previewDeleteAccount(int accountId);
+  Future<bool> deleteAccountIfMatches(AccountDeleteImpact expected);
   Future<void> deleteAccount(int accountId);
   Future<List<AccountOverview>> getAccountOverviews();
 
@@ -45,7 +49,10 @@ abstract class ILedgerRepository {
 
   /// 私人记忆本规则 CRUD
   Future<List<PayeeRule>> getPayeeRules();
-  Future<int> upsertPayeeRule(PayeeRule rule);
+  Future<int> upsertPayeeRule(
+    PayeeRule rule, {
+    bool preserveExistingDefaultNote = false,
+  });
   Future<void> deletePayeeRule(int id);
 
   /// 批量入库与已导入外部单号查询（供阶段 2 账单导入去重使用）
@@ -60,6 +67,63 @@ abstract class ILedgerRepository {
     required List<LedgerBudget> budgets,
     List<PayeeRule> payeeRules = const [],
   });
+}
+
+/// 预览与删除共用选择逻辑。目标不存在和同类型只剩一个分类要分别处理。
+({LedgerCategory target, LedgerCategory? fallback})? _categoryDeletion(
+  List<LedgerCategory> categories,
+  int categoryId,
+) {
+  final target = categories.where((c) => c.id == categoryId).firstOrNull;
+  if (target == null) return null;
+  final siblings = categories
+      .where((c) => c.type == target.type && c.id != categoryId)
+      .toList()
+    ..sort((a, b) {
+      final order = b.sortOrder.compareTo(a.sortOrder);
+      return order != 0 ? order : a.id!.compareTo(b.id!);
+    });
+  final other = siblings.where((c) => c.name == '其他').firstOrNull;
+  return (target: target, fallback: other ?? siblings.firstOrNull);
+}
+
+/// 编辑时沿用被编辑的编号，仅在收支方向一致时按目标关键词保留已有备注。
+PayeeRule _mergePayeeRule(
+  PayeeRule rule,
+  PayeeRule? sameKeyword,
+  bool preserveExistingDefaultNote, {
+  required bool sameDirection,
+}) {
+  return rule.copyWith(
+    id: rule.id ?? sameKeyword?.id,
+    payeeKeyword: rule.payeeKeyword.trim(),
+    defaultNote: preserveExistingDefaultNote &&
+            sameDirection &&
+            rule.defaultNote.trim().isEmpty
+        ? sameKeyword?.defaultNote ?? ''
+        : rule.defaultNote.trim(),
+  );
+}
+
+bool _matchesAccountImpact(
+  AccountDeleteImpact expected,
+  AccountDeleteImpact current,
+) {
+  return expected.account.id == current.account.id &&
+      expected.fallbackAccount.id == current.fallbackAccount.id &&
+      expected.migratedTransactionCount == current.migratedTransactionCount &&
+      expected.lostInitialBalanceCents == current.lostInitialBalanceCents;
+}
+
+bool _matchesCategoryImpact(
+  CategoryDeleteImpact expected,
+  CategoryDeleteImpact current,
+) {
+  return expected.category.id == current.category.id &&
+      expected.fallbackCategory.id == current.fallbackCategory.id &&
+      expected.migratedTransactionCount == current.migratedTransactionCount &&
+      expected.deletedBudgetCount == current.deletedBudgetCount &&
+      expected.deletedRuleCount == current.deletedRuleCount;
 }
 
 /// 基于本地 SQLite 的生产仓储实现
@@ -102,38 +166,87 @@ class LedgerRepository implements ILedgerRepository {
     );
   }
 
+  Future<List<LedgerCategory>> _categoriesForDeletion(Transaction txn) async {
+    final rows = await txn.query('categories');
+    return rows.map(LedgerCategory.fromMap).toList();
+  }
+
+  Future<CategoryDeleteImpact?> _computeCategoryDeleteImpact(
+    Transaction txn,
+    int categoryId,
+  ) async {
+    final categories = await _categoriesForDeletion(txn);
+    final plan = _categoryDeletion(categories, categoryId);
+    if (plan == null || plan.fallback == null) return null;
+    final counts = await txn.rawQuery('''
+      SELECT (SELECT COUNT(*) FROM transactions WHERE category_id = ?) AS txs,
+             (SELECT COUNT(*) FROM budgets WHERE category_id = ?) AS budgets,
+             (SELECT COUNT(*) FROM payee_rules WHERE category_id = ?) AS rules
+    ''', [categoryId, categoryId, categoryId]);
+    return CategoryDeleteImpact(
+      category: plan.target,
+      fallbackCategory: plan.fallback!,
+      migratedTransactionCount: counts.single['txs'] as int,
+      deletedBudgetCount: counts.single['budgets'] as int,
+      deletedRuleCount: counts.single['rules'] as int,
+    );
+  }
+
+  @override
+  Future<CategoryDeleteImpact?> previewDeleteCategory(int categoryId) async {
+    final db = await _db;
+    return db.transaction((txn) => _computeCategoryDeleteImpact(txn, categoryId));
+  }
+
+  @override
+  Future<bool> deleteCategoryIfMatches(CategoryDeleteImpact expected) async {
+    final categoryId = expected.category.id;
+    if (categoryId == null) return false;
+    final db = await _db;
+    return db.transaction((txn) async {
+      final current = await _computeCategoryDeleteImpact(txn, categoryId);
+      if (current == null || !_matchesCategoryImpact(expected, current)) {
+        return false;
+      }
+      await txn.update(
+        'transactions',
+        {'category_id': current.fallbackCategory.id},
+        where: 'category_id = ?',
+        whereArgs: [categoryId],
+      );
+      await txn.delete(
+        'budgets',
+        where: 'category_id = ?',
+        whereArgs: [categoryId],
+      );
+      await txn.delete(
+        'payee_rules',
+        where: 'category_id = ?',
+        whereArgs: [categoryId],
+      );
+      await txn.delete(
+        'categories',
+        where: 'id = ?',
+        whereArgs: [categoryId],
+      );
+      return true;
+    });
+  }
+
   @override
   Future<void> deleteCategory(int categoryId) async {
     final db = await _db;
     await db.transaction((txn) async {
-      final targetRows = await txn.query(
-        'categories',
-        where: 'id = ?',
-        whereArgs: [categoryId],
-        limit: 1,
-      );
-      if (targetRows.isEmpty) return;
-      final target = LedgerCategory.fromMap(targetRows.first);
-
-      final siblings = await txn.query(
-        'categories',
-        where: 'type = ? AND id != ?',
-        whereArgs: [target.type.code, categoryId],
-        orderBy: 'sort_order DESC, id ASC',
-      );
-      if (siblings.isEmpty) {
+      final categories = await _categoriesForDeletion(txn);
+      final plan = _categoryDeletion(categories, categoryId);
+      if (plan == null) return;
+      if (plan.fallback == null) {
         throw StateError('每种收支类型至少需要保留一个分类');
       }
 
-      final fallbackRow = siblings.firstWhere(
-        (r) => (r['name'] as String) == '其他',
-        orElse: () => siblings.first,
-      );
-      final fallbackId = fallbackRow['id'] as int;
-
       await txn.update(
         'transactions',
-        {'category_id': fallbackId},
+        {'category_id': plan.fallback!.id},
         where: 'category_id = ?',
         whereArgs: [categoryId],
       );
@@ -182,23 +295,84 @@ class LedgerRepository implements ILedgerRepository {
     );
   }
 
+  Future<LedgerAccount?> _fallbackAccount(Transaction txn, int accountId) async {
+    final rows = await txn.query(
+      'accounts',
+      where: 'id != ?',
+      whereArgs: [accountId],
+      orderBy: 'sort_order ASC, id ASC',
+      limit: 1,
+    );
+    return rows.isEmpty ? null : LedgerAccount.fromMap(rows.single);
+  }
+
+  Future<AccountDeleteImpact?> _computeAccountDeleteImpact(
+    Transaction txn,
+    int accountId,
+  ) async {
+    final rows = await txn.query(
+      'accounts',
+      where: 'id = ?',
+      whereArgs: [accountId],
+    );
+    if (rows.isEmpty) return null;
+    final account = LedgerAccount.fromMap(rows.single);
+    final fallback = await _fallbackAccount(txn, accountId);
+    if (fallback == null) return null;
+    final counts = await txn.rawQuery(
+      'SELECT COUNT(*) AS cnt FROM transactions WHERE account_id = ?',
+      [accountId],
+    );
+    return AccountDeleteImpact(
+      account: account,
+      fallbackAccount: fallback,
+      migratedTransactionCount: counts.single['cnt'] as int,
+      lostInitialBalanceCents: account.initialBalanceCents,
+    );
+  }
+
+  @override
+  Future<AccountDeleteImpact?> previewDeleteAccount(int accountId) async {
+    final db = await _db;
+    return db.transaction((txn) => _computeAccountDeleteImpact(txn, accountId));
+  }
+
+  @override
+  Future<bool> deleteAccountIfMatches(AccountDeleteImpact expected) async {
+    final accountId = expected.account.id;
+    if (accountId == null) return false;
+    final db = await _db;
+    return db.transaction((txn) async {
+      final current = await _computeAccountDeleteImpact(txn, accountId);
+      if (current == null || !_matchesAccountImpact(expected, current)) {
+        return false;
+      }
+      await txn.update(
+        'transactions',
+        {'account_id': current.fallbackAccount.id},
+        where: 'account_id = ?',
+        whereArgs: [accountId],
+      );
+      await txn.delete(
+        'accounts',
+        where: 'id = ?',
+        whereArgs: [accountId],
+      );
+      return true;
+    });
+  }
+
   @override
   Future<void> deleteAccount(int accountId) async {
     final db = await _db;
     await db.transaction((txn) async {
-      final others = await txn.query(
-        'accounts',
-        where: 'id != ?',
-        whereArgs: [accountId],
-        orderBy: 'sort_order ASC, id ASC',
-      );
-      if (others.isEmpty) {
+      final fallback = await _fallbackAccount(txn, accountId);
+      if (fallback == null) {
         throw StateError('至少需要保留一个账户');
       }
-      final fallbackId = others.first['id'] as int;
       await txn.update(
         'transactions',
-        {'account_id': fallbackId},
+        {'account_id': fallback.id},
         where: 'account_id = ?',
         whereArgs: [accountId],
       );
@@ -439,17 +613,66 @@ class LedgerRepository implements ILedgerRepository {
   }
 
   @override
-  Future<int> upsertPayeeRule(PayeeRule rule) async {
+  Future<int> upsertPayeeRule(
+    PayeeRule rule, {
+    bool preserveExistingDefaultNote = false,
+  }) async {
     final keyword = rule.payeeKeyword.trim();
     if (keyword.isEmpty) {
       throw ArgumentError('收款方关键词不能为空');
     }
     final db = await _db;
-    return db.insert(
-      'payee_rules',
-      rule.copyWith(payeeKeyword: keyword).toMap(),
-      conflictAlgorithm: ConflictAlgorithm.replace,
-    );
+    return db.transaction((txn) async {
+      final rows = await txn.query(
+        'payee_rules',
+        where: 'payee_keyword = ?',
+        whereArgs: [keyword],
+      );
+      final existing = rows.isEmpty ? null : PayeeRule.fromMap(rows.single);
+      var sameDirection = false;
+      if (existing != null && preserveExistingDefaultNote) {
+        if (existing.categoryId == rule.categoryId) {
+          sameDirection = true;
+        } else {
+          final catRows = await txn.query(
+            'categories',
+            columns: ['id', 'type'],
+            where: 'id IN (?, ?)',
+            whereArgs: [existing.categoryId, rule.categoryId],
+          );
+          final typeById = {
+            for (final row in catRows) row['id'] as int: row['type'] as String,
+          };
+          sameDirection = typeById[existing.categoryId] != null &&
+              typeById[existing.categoryId] == typeById[rule.categoryId];
+        }
+      }
+      final merged = _mergePayeeRule(
+        rule,
+        existing,
+        preserveExistingDefaultNote,
+        sameDirection: sameDirection,
+      );
+      final id = merged.id;
+      final values = merged.toMap();
+      if (id != null) {
+        if (existing != null && existing.id != id) {
+          await txn.delete(
+            'payee_rules',
+            where: 'id = ?',
+            whereArgs: [existing.id],
+          );
+        }
+        final updated = await txn.update(
+          'payee_rules',
+          values,
+          where: 'id = ?',
+          whereArgs: [id],
+        );
+        if (updated != 0) return id;
+      }
+      return txn.insert('payee_rules', values);
+    });
   }
 
   @override
@@ -607,19 +830,39 @@ class InMemoryLedgerRepository implements ILedgerRepository {
   }
 
   @override
+  Future<CategoryDeleteImpact?> previewDeleteCategory(int categoryId) async {
+    final plan = _categoryDeletion(_categories, categoryId);
+    if (plan == null || plan.fallback == null) return null;
+    return CategoryDeleteImpact(
+      category: plan.target,
+      fallbackCategory: plan.fallback!,
+      migratedTransactionCount:
+          _transactions.where((t) => t.categoryId == categoryId).length,
+      deletedBudgetCount: _budgets.where((b) => b.categoryId == categoryId).length,
+      deletedRuleCount: _payeeRules.where((r) => r.categoryId == categoryId).length,
+    );
+  }
+
+  @override
+  Future<bool> deleteCategoryIfMatches(CategoryDeleteImpact expected) async {
+    final categoryId = expected.category.id;
+    if (categoryId == null) return false;
+    final current = await previewDeleteCategory(categoryId);
+    if (current == null || !_matchesCategoryImpact(expected, current)) {
+      return false;
+    }
+    await deleteCategory(categoryId);
+    return true;
+  }
+
+  @override
   Future<void> deleteCategory(int categoryId) async {
-    final targetIdx = _categories.indexWhere((c) => c.id == categoryId);
-    if (targetIdx == -1) return;
-    final target = _categories[targetIdx];
-    final siblings =
-        _categories.where((c) => c.type == target.type && c.id != categoryId).toList();
-    if (siblings.isEmpty) {
+    final plan = _categoryDeletion(_categories, categoryId);
+    if (plan == null) return;
+    final fallback = plan.fallback;
+    if (fallback == null) {
       throw StateError('每种收支类型至少需要保留一个分类');
     }
-    final fallback = siblings.firstWhere(
-      (c) => c.name == '其他',
-      orElse: () => siblings.first,
-    );
     for (var i = 0; i < _transactions.length; i++) {
       if (_transactions[i].categoryId == categoryId) {
         _transactions[i] = _transactions[i].copyWith(categoryId: fallback.id!);
@@ -627,11 +870,13 @@ class InMemoryLedgerRepository implements ILedgerRepository {
     }
     _budgets.removeWhere((b) => b.categoryId == categoryId);
     _payeeRules.removeWhere((r) => r.categoryId == categoryId);
-    _categories.removeAt(targetIdx);
+    _categories.remove(plan.target);
   }
 
   @override
-  Future<List<LedgerAccount>> getAccounts() async {
+  Future<List<LedgerAccount>> getAccounts() async => _sortedAccounts();
+
+  List<LedgerAccount> _sortedAccounts() {
     final list = List<LedgerAccount>.from(_accounts);
     list.sort((a, b) {
       final orderCmp = a.sortOrder.compareTo(b.sortOrder);
@@ -653,13 +898,42 @@ class InMemoryLedgerRepository implements ILedgerRepository {
     if (idx != -1) _accounts[idx] = account;
   }
 
+  LedgerAccount? _fallbackAccount(int accountId) =>
+      _sortedAccounts().where((a) => a.id != accountId).firstOrNull;
+
+  @override
+  Future<AccountDeleteImpact?> previewDeleteAccount(int accountId) async {
+    final account = _accounts.where((a) => a.id == accountId).firstOrNull;
+    final fallback = _fallbackAccount(accountId);
+    if (account == null || fallback == null) return null;
+    return AccountDeleteImpact(
+      account: account,
+      fallbackAccount: fallback,
+      migratedTransactionCount:
+          _transactions.where((t) => t.accountId == accountId).length,
+      lostInitialBalanceCents: account.initialBalanceCents,
+    );
+  }
+
+  @override
+  Future<bool> deleteAccountIfMatches(AccountDeleteImpact expected) async {
+    final accountId = expected.account.id;
+    if (accountId == null) return false;
+    final current = await previewDeleteAccount(accountId);
+    if (current == null || !_matchesAccountImpact(expected, current)) {
+      return false;
+    }
+    await deleteAccount(accountId);
+    return true;
+  }
+
   @override
   Future<void> deleteAccount(int accountId) async {
-    final others = _accounts.where((a) => a.id != accountId).toList();
-    if (others.isEmpty) {
+    final fallback = _fallbackAccount(accountId);
+    if (fallback == null) {
       throw StateError('至少需要保留一个账户');
     }
-    final fallbackId = others.first.id!;
+    final fallbackId = fallback.id!;
     for (var i = 0; i < _transactions.length; i++) {
       if (_transactions[i].accountId == accountId) {
         _transactions[i] = _transactions[i].copyWith(accountId: fallbackId);
@@ -843,26 +1117,50 @@ class InMemoryLedgerRepository implements ILedgerRepository {
     list.sort((a, b) {
       final tA = a.createdAt ?? DateTime.fromMillisecondsSinceEpoch(0);
       final tB = b.createdAt ?? DateTime.fromMillisecondsSinceEpoch(0);
-      return tB.compareTo(tA);
+      final order = tB.compareTo(tA);
+      return order != 0 ? order : (b.id ?? 0).compareTo(a.id ?? 0);
     });
     return list;
   }
 
   @override
-  Future<int> upsertPayeeRule(PayeeRule rule) async {
+  Future<int> upsertPayeeRule(
+    PayeeRule rule, {
+    bool preserveExistingDefaultNote = false,
+  }) async {
     final keyword = rule.payeeKeyword.trim();
     if (keyword.isEmpty) {
       throw ArgumentError('收款方关键词不能为空');
     }
-    _payeeRules.removeWhere((r) => r.payeeKeyword == keyword);
-    final id = _nextRuleId++;
-    _payeeRules.add(
-      rule.copyWith(
-        id: id,
-        payeeKeyword: keyword,
-        createdAt: rule.createdAt ?? DateTime.now(),
-      ),
+    final existing = _payeeRules
+        .where((r) => r.payeeKeyword.trim() == keyword)
+        .firstOrNull;
+    var sameDirection = false;
+    if (existing != null && preserveExistingDefaultNote) {
+      if (existing.categoryId == rule.categoryId) {
+        sameDirection = true;
+      } else {
+        final oldCat = _categories
+            .where((c) => c.id == existing.categoryId)
+            .firstOrNull;
+        final newCat = _categories
+            .where((c) => c.id == rule.categoryId)
+            .firstOrNull;
+        sameDirection = oldCat != null &&
+            newCat != null &&
+            oldCat.type == newCat.type;
+      }
+    }
+    final merged = _mergePayeeRule(
+      rule,
+      existing,
+      preserveExistingDefaultNote,
+      sameDirection: sameDirection,
     );
+    final id = merged.id ?? _nextRuleId;
+    if (id >= _nextRuleId) _nextRuleId = id + 1;
+    _payeeRules.removeWhere((r) => r.id == id || r == existing);
+    _payeeRules.add(PayeeRule.fromMap(merged.copyWith(id: id).toMap()));
     return id;
   }
 

@@ -94,10 +94,10 @@ object NativeLedgerWriter {
             val account = accounts.firstOrNull { it.name == payment.preferredAccountName }
                 ?: accounts.first()
 
-            // 读取私人记忆本规则
+            // 读取私人记忆本规则：与 Dart 端保持一致，按最近更新（created_at DESC, id DESC）优先
             val rules = mutableListOf<Pair<String, Long>>()
             db.rawQuery(
-                "SELECT payee_keyword, category_id FROM payee_rules ORDER BY LENGTH(payee_keyword) DESC, id DESC",
+                "SELECT payee_keyword, category_id FROM payee_rules ORDER BY created_at DESC, id DESC",
                 null,
             ).use { cursor ->
                 while (cursor.moveToNext()) {
@@ -112,7 +112,7 @@ object NativeLedgerWriter {
             var suggestedId: Long? = null
             var reason = "默认归类"
 
-            // 1. 私人记忆本优先（精准 -> 长词包含）
+            // 1. 私人记忆本优先（精准匹配按最新优先 -> 包含匹配按关键词长度降序、同长度按最新优先）
             if (normPayee.isNotEmpty()) {
                 for ((kw, catId) in rules) {
                     if (catById.containsKey(catId) && kw.trim().lowercase() == normPayee) {
@@ -122,7 +122,8 @@ object NativeLedgerWriter {
                     }
                 }
                 if (suggestedId == null) {
-                    for ((kw, catId) in rules) {
+                    val sortedByLen = rules.sortedByDescending { it.first.length }
+                    for ((kw, catId) in sortedByLen) {
                         val lkw = kw.trim().lowercase()
                         if (lkw.isNotEmpty() && catById.containsKey(catId) && normPayee.contains(lkw)) {
                             suggestedId = catId
@@ -186,6 +187,7 @@ object NativeLedgerWriter {
             )
             db.rawQuery("PRAGMA busy_timeout = 3000", null).close()
             val now = System.currentTimeMillis()
+            val payee = draft.payment.payee.trim()
             db.beginTransaction()
             try {
                 val values = ContentValues().apply {
@@ -193,7 +195,7 @@ object NativeLedgerWriter {
                     put("amount_cents", draft.payment.amountCents)
                     put("category_id", chosenCategoryId)
                     put("account_id", draft.accountId)
-                    put("payee", draft.payment.payee.trim())
+                    put("payee", payee)
                     put("note", "")
                     put("occurred_at", now)
                     put("source", "auto")
@@ -205,19 +207,39 @@ object NativeLedgerWriter {
                 val rowId = db.insertOrThrow("transactions", null, values)
                 if (rowId <= 0) return false
 
-                if (rememberPayeeRule && draft.payment.payee.trim().isNotEmpty()) {
+                if (rememberPayeeRule && payee.isNotEmpty()) {
                     val ruleValues = ContentValues().apply {
-                        put("payee_keyword", draft.payment.payee.trim())
                         put("category_id", chosenCategoryId)
-                        put("default_note", "")
                         put("created_at", now)
                     }
-                    db.insertWithOnConflict(
-                        "payee_rules",
-                        null,
-                        ruleValues,
-                        SQLiteDatabase.CONFLICT_REPLACE,
-                    )
+                    // 仅在同收支方向下保留原私人备注；在同一事务内先查后写，兼容 Android 7。
+                    val args = arrayOf(payee)
+                    var exists = false
+                    var existingType: String? = null
+                    db.rawQuery(
+                        """
+                        SELECT c.type
+                        FROM payee_rules r
+                        LEFT JOIN categories c ON c.id = r.category_id
+                        WHERE r.payee_keyword = ?
+                        """.trimIndent(),
+                        args,
+                    ).use { cursor ->
+                        if (cursor.moveToFirst()) {
+                            exists = true
+                            existingType = if (cursor.isNull(0)) null else cursor.getString(0)
+                        }
+                    }
+                    if (exists) {
+                        if (existingType != draft.payment.typeCode) {
+                            ruleValues.put("default_note", "")
+                        }
+                        db.update("payee_rules", ruleValues, "payee_keyword = ?", args)
+                    } else {
+                        ruleValues.put("payee_keyword", payee)
+                        ruleValues.put("default_note", "")
+                        db.insertOrThrow("payee_rules", null, ruleValues)
+                    }
                 }
                 db.setTransactionSuccessful()
             } finally {

@@ -323,6 +323,45 @@ class PaymentOverlayControllerTest {
     }
 
     @Test
+    fun rememberingExistingPayeeUpdatesCategoryAndKeepsDefaultNote() {
+        val real = showPayment()
+        real.control("餐饮").performClick()
+        real.control("记住").performClick()
+        real.control("确认记账").performClick()
+        assertEquals(LedgerState(1, 18450, "二食堂麻辣烫/7/保留备注"), ledger())
+    }
+
+    @Test
+    fun rememberingOppositeDirectionDoesNotInheritPreviousDirectionNote() {
+        db.execSQL("INSERT INTO categories VALUES (11, '退款返现', 'income', 0, 1)")
+        val incomePayment = payment.copy(typeCode = "income")
+        val draft = checkNotNull(NativeLedgerWriter.buildDraft(context, incomePayment))
+        assertTrue(NativeLedgerWriter.saveTransaction(context, draft, 11, true))
+        val note = db.rawQuery(
+            "SELECT category_id || '/' || default_note FROM payee_rules WHERE payee_keyword = ?",
+            arrayOf(payment.payee),
+        ).use {
+            check(it.moveToFirst())
+            it.getString(0)
+        }
+        assertEquals("11/", note)
+    }
+
+    @Test
+    fun updatedCaseVariantRuleTakesPrecedenceByLatestTimestamp() {
+        db.execSQL("DELETE FROM payee_rules")
+        db.execSQL("INSERT INTO payee_rules VALUES (1, 'ABC', 7, '', 100)")
+        db.execSQL("INSERT INTO payee_rules VALUES (2, 'abc', 9, '', 200)")
+        val draftBefore = checkNotNull(NativeLedgerWriter.buildDraft(context, payment.copy(payee = "ABC")))
+        assertEquals(9L, draftBefore.suggestedCategoryId)
+
+        // 重新记住 'ABC' 为分类 7 后，其 created_at 最新，应与 Dart 一致优先命中分类 7
+        assertTrue(NativeLedgerWriter.saveTransaction(context, draftBefore, 7, true))
+        val draftAfter = checkNotNull(NativeLedgerWriter.buildDraft(context, payment.copy(payee = "ABC")))
+        assertEquals(7L, draftAfter.suggestedCategoryId)
+    }
+
+    @Test
     fun realConfirmationPersistsPaymentAndChosenRuleOnlyOnce() {
         val real = showPayment("三食堂")
         real.control("餐饮").performClick()
