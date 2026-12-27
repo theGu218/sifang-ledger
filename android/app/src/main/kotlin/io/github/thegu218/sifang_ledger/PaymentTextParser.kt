@@ -64,6 +64,11 @@ object PaymentTextParser {
         return successSignals.any { text.contains(it) }
     }
 
+    // 只用于后台。单独的结果行才能作为依据，不能把「未支付成功」或广告当作成功。
+    internal fun isAutomaticResult(text: String): Boolean =
+        ignoreScreenSignals.none { text.contains(it) } &&
+            text.lineSequence().any { it.trim() in successSignals }
+
     fun parse(
         rawText: String,
         packageHint: String = "",

@@ -59,6 +59,9 @@ class MainActivity : FlutterActivity() {
                     call.argument<Boolean>("enabled")?.let {
                         AutoCapturePrefs.setEnabled(this, it)
                     }
+                    call.argument<Boolean>("windowCapture")?.let {
+                        AutoCapturePrefs.setWindowCapture(this, it)
+                    }
                     call.argument<String>("popupMode")?.let {
                         AutoCapturePrefs.setPopupMode(this, it)
                     }
@@ -164,6 +167,7 @@ class MainActivity : FlutterActivity() {
         return mapOf(
             "supported" to true,
             "enabled" to AutoCapturePrefs.isEnabled(this),
+            "windowCapture" to AutoCapturePrefs.canCaptureWindow(this),
             "accessibilityEnabled" to PaymentAccessibilityService.isRunning(),
             "overlayPermissionGranted" to PaymentOverlayController.canDrawOverlays(this),
             "ignoringBatteryOptimizations" to ignoringBattery,
@@ -206,7 +210,7 @@ class MainActivity : FlutterActivity() {
             }
             if (outFile.exists() && outFile.length() > 0) outFile.absolutePath else null
         } catch (e: Exception) {
-            AutoCapturePrefs.addLog("读取分享截图失败: ${e.message}")
+            AutoCapturePrefs.addLog("读取分享截图失败")
             null
         }
     }

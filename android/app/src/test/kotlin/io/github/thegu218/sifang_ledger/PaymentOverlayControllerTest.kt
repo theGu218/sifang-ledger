@@ -4,6 +4,9 @@ import android.content.Context
 import android.database.sqlite.SQLiteDatabase
 import android.os.Looper
 import android.view.View
+import android.view.accessibility.AccessibilityEvent
+import android.view.accessibility.AccessibilityNodeInfo
+import android.view.accessibility.AccessibilityWindowInfo
 import android.view.inspector.WindowInspector
 import java.util.concurrent.TimeUnit
 import org.junit.After
@@ -13,11 +16,13 @@ import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
+import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.LooperMode
+import org.robolectric.shadows.ShadowLog
 import org.robolectric.shadows.ShadowSettings
 import org.robolectric.shadows.ShadowToast
 
@@ -104,6 +109,127 @@ class PaymentOverlayControllerTest {
 
     private fun passCountdown() {
         repeat(5) { main.idleFor(1, TimeUnit.SECONDS) }
+    }
+
+    private fun withAutomaticConfirmation(
+        checkWindow: (PaymentAccessibilityService, AccessibilityEvent, AccessibilityNodeInfo) -> Unit,
+    ) {
+        val controller = Robolectric.buildService(PaymentAccessibilityService::class.java).create()
+        val service = controller.get()
+        try {
+            val pkg = "com.eg.android.AlipayGphone"
+            val window = AccessibilityWindowInfo()
+            shadowOf(window).setId(7)
+            val node = AccessibilityNodeInfo().apply {
+                packageName = pkg
+                text = "支付成功\n二食堂麻辣烫\n¥15.50"
+            }
+            shadowOf(node).setAccessibilityWindowInfo(window)
+            shadowOf(service).setRootInActiveWindow(node)
+            val event = AccessibilityEvent(AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED)
+            event.packageName = pkg
+            event.className = "com.alipay.PayResultActivity"
+            shadowOf(event).setWindowId(7)
+            service.onAccessibilityEvent(event)
+            main.idleFor(600, TimeUnit.MILLISECONDS)
+            assertEquals(1, WindowInspector.getGlobalWindowViews().size)
+            checkWindow(service, event, node)
+        } finally {
+            controller.destroy()
+        }
+    }
+
+    @Test
+    fun repeatedStateEventForSamePaymentDoesNotDismissConfirmation() {
+        withAutomaticConfirmation { service, event, _ ->
+            val overlay = WindowInspector.getGlobalWindowViews().single()
+            service.onAccessibilityEvent(event)
+            main.idleFor(600, TimeUnit.MILLISECONDS)
+            assertTrue(overlay in WindowInspector.getGlobalWindowViews())
+            passCountdown()
+            assertEquals(1, ledger().transactions)
+            assertEquals(18450L, ledger().balance)
+        }
+    }
+
+    @Test
+    fun sameWindowLosingPaymentEvidenceBeforeSaveCancelsCountdown() {
+        val before = ledger()
+        withAutomaticConfirmation { service, _, node ->
+            node.text = "未支付成功"
+            shadowOf(service).setRootInActiveWindow(node)
+            passCountdown()
+            assertEquals(before, ledger())
+        }
+    }
+
+    @Test
+    fun sameWindowShowingAnotherAmountDoesNotSaveTheOldPayment() {
+        val before = ledger()
+        withAutomaticConfirmation { service, _, node ->
+            node.text = "支付成功\n二食堂麻辣烫\n¥20.00"
+            shadowOf(service).setRootInActiveWindow(node)
+            passCountdown()
+            assertEquals(before, ledger())
+        }
+    }
+
+    @Test
+    fun rejectedInsertDoesNotLogPrivateValuesOrUpdateARule() {
+        val before = ledger()
+        db.execSQL("""
+            CREATE TRIGGER reject_payment BEFORE INSERT ON transactions
+            BEGIN SELECT RAISE(ABORT, '模拟写入失败'); END
+        """.trimIndent())
+        val draft = checkNotNull(NativeLedgerWriter.buildDraft(context, payment))
+        assertFalse(NativeLedgerWriter.saveTransaction(context, draft, 7, true))
+        assertFalse(ShadowLog.getLogs().any { payment.payee in it.msg.orEmpty() })
+        assertEquals(before, ledger())
+    }
+
+    @Test
+    fun leavingPaymentPageBeforeCountdownCannotWrite() {
+        val before = ledger()
+        var sameWindow = true
+        val draft = checkNotNull(NativeLedgerWriter.buildDraft(context, payment))
+        assertTrue(PaymentOverlayController.showDraft(context, draft) { sameWindow })
+        sameWindow = false
+        passCountdown()
+        assertEquals(before, ledger())
+        assertTrue(WindowInspector.getGlobalWindowViews().isEmpty())
+    }
+
+    @Test
+    fun turningOffCaptureCancelsPendingConfirmationAndRememberChoice() {
+        val before = ledger()
+        val draft = checkNotNull(NativeLedgerWriter.buildDraft(context, payment))
+        assertTrue(PaymentOverlayController.showDraft(context, draft) { AutoCapturePrefs.isEnabled(context) })
+        val overlay = WindowInspector.getGlobalWindowViews().single()
+        overlay.control("记住").performClick()
+        AutoCapturePrefs.setEnabled(context, false)
+        assertTrue(WindowInspector.getGlobalWindowViews().isEmpty())
+        AutoCapturePrefs.setEnabled(context, true)
+        overlay.control("确认记账").performClick()
+        passCountdown()
+        assertEquals(before, ledger())
+    }
+
+    @Test
+    fun togglingBackgroundCaptureDoesNotInterruptExplicitManualConfirmation() {
+        val overlay = showPayment()
+        AutoCapturePrefs.setEnabled(context, false)
+        overlay.control("确认记账").performClick()
+        assertEquals(1, ledger().transactions)
+    }
+
+    @Test
+    fun savingDoesNotLogPaymentDetails() {
+        AutoCapturePrefs.clearLogs()
+        showPayment()
+        passCountdown()
+        assertEquals(1, ledger().transactions)
+        val logs = AutoCapturePrefs.getLogs().joinToString()
+        assertFalse(logs, payment.payee in logs || "15.50" in logs || "支付宝" in logs)
     }
 
     @Test

@@ -31,6 +31,7 @@ class AutoCaptureStatus {
     required this.popupMode,
     required this.countdownSeconds,
     required this.androidSdkInt,
+    this.windowCapture = false,
   });
 
   final bool supported;
@@ -41,6 +42,7 @@ class AutoCaptureStatus {
   final AutoPopupMode popupMode;
   final int countdownSeconds;
   final int androidSdkInt;
+  final bool windowCapture;
 
   bool get isReadyForAutoCapture =>
       supported &&
@@ -71,6 +73,7 @@ class AutoCaptureStatus {
       popupMode: AutoPopupMode.fromCode(map['popupMode'] as String?),
       countdownSeconds: (map['countdownSeconds'] as int?) ?? 5,
       androidSdkInt: (map['androidSdkInt'] as int?) ?? 0,
+      windowCapture: map['windowCapture'] == true,
     );
   }
 }
@@ -141,15 +144,17 @@ class AutoCaptureBridge {
     }
   }
 
-  /// 更新自动记账总开关、弹窗模式（倒计时/手动确认）与倒计时秒数
+  /// 只传本次修改的设置。页面识别和后台截屏独立授权。
   static Future<void> updateSettings({
     bool? enabled,
+    bool? windowCapture,
     AutoPopupMode? popupMode,
     int? countdownSeconds,
   }) async {
     try {
       await _channel.invokeMethod<void>('updateSettings', {
         'enabled': ?enabled,
+        'windowCapture': ?windowCapture,
         if (popupMode != null) 'popupMode': popupMode.code,
         'countdownSeconds': ?countdownSeconds,
       });

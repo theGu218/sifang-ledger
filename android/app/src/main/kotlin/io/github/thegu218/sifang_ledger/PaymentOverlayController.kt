@@ -27,6 +27,7 @@ import android.widget.Toast
 object PaymentOverlayController {
     private val mainHandler = Handler(Looper.getMainLooper())
     private var currentView: View? = null
+    private var automatic = false
     private var countdownRunnable: Runnable? = null
 
     fun canDrawOverlays(context: Context): Boolean {
@@ -40,6 +41,7 @@ object PaymentOverlayController {
         val suggestedCategoryId: Long,
         val details: String,
         val save: ((categoryId: Long, remember: Boolean) -> Boolean)?,
+        val stillAllowed: (() -> Boolean)? = null,
     )
 
     internal fun showTestOverlay(context: Context, payment: NativeParsedPayment): Boolean {
@@ -57,13 +59,21 @@ object PaymentOverlayController {
         ))
     }
 
-    fun show(context: Context, draft: NativeAutoDraft): Boolean {
+    fun show(context: Context, draft: NativeAutoDraft): Boolean =
+        showDraft(context, draft, null)
+
+    internal fun showDraft(
+        context: Context,
+        draft: NativeAutoDraft,
+        stillAllowed: (() -> Boolean)?,
+    ): Boolean {
         val appContext = context.applicationContext
         return present(appContext, OverlayContent(
             payment = draft.payment,
             categories = draft.categories,
             suggestedCategoryId = draft.suggestedCategoryId,
             details = "${draft.classifyReason} · ${draft.accountName}",
+            stillAllowed = stillAllowed,
             save = { categoryId, remember ->
                 NativeLedgerWriter.saveTransaction(appContext, draft, categoryId, remember)
             },
@@ -77,6 +87,7 @@ object PaymentOverlayController {
         }
 
         fun presentOnMainThread(): Boolean {
+            if (content.stillAllowed?.invoke() == false) return false
             // 真实付款可替换演示，演示不能挤掉等待确认的付款。
             if (content.save == null && currentView != null) return false
             dismissInternal(appContext)
@@ -92,11 +103,16 @@ object PaymentOverlayController {
         mainHandler.post { dismissInternal(appContext) }
     }
 
+    internal fun dismissAutomatic(context: Context) {
+        if (automatic) dismissInternal(context.applicationContext)
+    }
+
     private fun dismissInternal(context: Context) {
         countdownRunnable?.let { mainHandler.removeCallbacks(it) }
         countdownRunnable = null
         val view = currentView ?: return
         currentView = null
+        automatic = false
         try {
             val wm = context.getSystemService(Context.WINDOW_SERVICE) as WindowManager
             wm.removeViewImmediate(view)
@@ -270,6 +286,10 @@ object PaymentOverlayController {
         fun doConfirmSave() {
             if (currentView !== wrapper) return
             dismissInternal(context)
+            if (draft.stillAllowed?.invoke() == false) {
+                Toast.makeText(context, "付款窗口或授权已变化，未记账", Toast.LENGTH_SHORT).show()
+                return
+            }
             val saved = draft.save?.invoke(chosenCategoryId, rememberRule)
             val catName = draft.categories.firstOrNull { it.id == chosenCategoryId }?.name ?: ""
             val tip = when (saved) {
@@ -344,8 +364,9 @@ object PaymentOverlayController {
             val wm = context.getSystemService(Context.WINDOW_SERVICE) as WindowManager
             wm.addView(wrapper, params)
             currentView = wrapper
+            automatic = draft.stillAllowed != null
         } catch (e: Exception) {
-            AutoCapturePrefs.addLog("添加悬浮窗失败: ${e.message}")
+            AutoCapturePrefs.addLog("添加悬浮窗失败")
             return false
         }
 

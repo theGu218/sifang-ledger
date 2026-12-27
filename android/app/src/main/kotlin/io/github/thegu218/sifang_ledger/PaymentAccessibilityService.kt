@@ -11,17 +11,17 @@ import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
 import java.lang.ref.WeakReference
 
-/**
- * 离线自动记账无障碍服务：
- * 1. 仅监听支付宝(com.eg.android.AlipayGphone)与微信(com.tencent.mm)
- * 2. 优先直接读取界面文字节点（零开销、瞬时响应）
- * 3. 若遇微信等隐藏金额控件的支付结果页，在 Android 11+ 上走无障碍内存截屏 + 内置离线中文 OCR，识图后即焚
- */
+/** 自动识别仅处理指定付款窗口，磁贴是用户主动发起的单次操作。 */
 class PaymentAccessibilityService : AccessibilityService() {
 
     companion object {
         private const val PKG_ALIPAY = "com.eg.android.AlipayGphone"
         private const val PKG_WECHAT = "com.tencent.mm"
+
+        // 无法匹配的版本停止自动识别，后续按真机回放结果维护。
+        private val ALIPAY_PAGES = setOf("payresultactivity", "paysuccessactivity")
+        private val WECHAT_PAGES = setOf("walletorderinfoui", "walletorderinfo_newui",
+            "walletorderinfonewui", "paidorderui", "payresultui", "paysuccessui")
 
         @Volatile
         private var serviceRef: WeakReference<PaymentAccessibilityService>? = null
@@ -31,231 +31,268 @@ class PaymentAccessibilityService : AccessibilityService() {
         fun getInstance(): PaymentAccessibilityService? = serviceRef?.get()
     }
 
-    private val mainHandler = Handler(Looper.getMainLooper())
-    private var debounceRunnable: Runnable? = null
+    private data class PaymentWindow(val pkg: String, val id: Int, val name: String, val approval: Long)
 
-    private var lastClassName: String = ""
-    private var lastSignature: String = ""
-    private var lastCaptureElapsedMs: Long = 0L
-    private var lastOcrElapsedMs: Long = 0L
-    private var ocrInFlight: Boolean = false
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private var pending: Runnable? = null
+    private var target: PaymentWindow? = null
+    private var stopped = false
+    private var interruption = 0L
+    private var lastSignature: String? = null
+    private val clearSignature = Runnable { lastSignature = null }
+    private var lastOcrElapsedMs: Long? = null
+    private var ocrInFlight = false
 
     override fun onServiceConnected() {
         super.onServiceConnected()
+        stopped = false
         serviceRef = WeakReference(this)
         AutoCapturePrefs.addLog("无障碍自动记账服务已启动")
     }
 
-    override fun onDestroy() {
-        debounceRunnable?.let { mainHandler.removeCallbacks(it) }
-        if (serviceRef?.get() === this) {
-            serviceRef = null
-        }
-        AutoCapturePrefs.addLog("无障碍自动记账服务已停止")
-        super.onDestroy()
+    private fun cancelPage() {
+        pending?.let { mainHandler.removeCallbacks(it) }
+        pending = null
+        target = null
+        PaymentOverlayController.dismissAutomatic(this)
     }
 
     override fun onInterrupt() {
-        // 无需额外处理
+        interruption++
+        cancelPage()
+        mainHandler.removeCallbacks(clearSignature)
+        lastSignature = null
+    }
+
+    override fun onUnbind(intent: android.content.Intent?): Boolean {
+        disconnect()
+        return super.onUnbind(intent)
+    }
+
+    private fun disconnect() {
+        if (stopped) return
+        stopped = true
+        onInterrupt()
+        if (serviceRef?.get() === this) serviceRef = null
+        AutoCapturePrefs.addLog("无障碍自动记账服务已停止")
+    }
+
+    override fun onDestroy() {
+        disconnect()
+        super.onDestroy()
+    }
+
+    // 只接受窗口状态事件中的支付结果页特征。普通聊天即使有相同文字也不读取。
+    private fun isPaymentPage(pkg: String, name: String): Boolean {
+        val page = name.substringAfterLast('.').lowercase()
+        return when (pkg) {
+            PKG_WECHAT -> page in WECHAT_PAGES
+            PKG_ALIPAY -> page in ALIPAY_PAGES
+            else -> false
+        }
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
-        if (event == null) return
-        if (!AutoCapturePrefs.isEnabled(this)) return
-
-        val pkg = event.packageName?.toString() ?: return
-        if (pkg != PKG_ALIPAY && pkg != PKG_WECHAT) return
-
-        if (event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
-            val cls = event.className?.toString() ?: ""
-            if (cls.isNotBlank()) {
-                lastClassName = cls
-            }
+        if (event == null || stopped) return
+        val pkg = event.packageName?.toString().orEmpty()
+        val id = event.windowId
+        if (id < 0 || !AutoCapturePrefs.isEnabled(this) ||
+            (pkg != PKG_ALIPAY && pkg != PKG_WECHAT)
+        ) {
+            cancelPage()
+            return
         }
 
-        // 防抖 420ms，等待支付结果页动画渲染完毕再读取
-        debounceRunnable?.let { mainHandler.removeCallbacks(it) }
-        val task = Runnable { inspectCurrentWindow(pkg) }
-        debounceRunnable = task
+        when (event.eventType) {
+            AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED -> {
+                val name = event.className?.toString().orEmpty()
+                if (!isPaymentPage(pkg, name)) return cancelPage()
+                val next = PaymentWindow(pkg, id, name, AutoCapturePrefs.approvalVersion)
+                // 同一窗口可能连续通报状态，保留原来的确认窗和回调身份。
+                if (target != next) {
+                    cancelPage()
+                    target = next
+                }
+            }
+            AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED -> {
+                val current = target ?: return
+                if (current.pkg != pkg || current.id != id ||
+                    current.approval != AutoCapturePrefs.approvalVersion
+                ) {
+                    cancelPage()
+                    return
+                }
+            }
+            else -> return
+        }
+        val page = target ?: return
+        // 同一窗口连续刷新不反复推迟首次读取。
+        if (pending != null) return
+        val task = Runnable {
+            pending = null
+            inspectCurrentWindow(page)
+        }
+        pending = task
         mainHandler.postDelayed(task, 420L)
     }
 
-    /**
-     * 供下拉快捷磁贴主动调用：立即对当前屏幕做一次离线内存截屏识图并弹窗
-     */
-    fun triggerManualScreenOcr() {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
-            AutoCapturePrefs.addLog("当前安卓版本低于 11，不支持无障碍内存截屏")
-            return
-        }
-        captureViaMemoryOcr(
-            packageHint = "",
-            requireSuccessSignal = false,
-            bypassCooldown = true,
-        )
+    private fun verifiedRoot(page: PaymentWindow): AccessibilityNodeInfo? {
+        if (stopped || target !== page || page.approval != AutoCapturePrefs.approvalVersion ||
+            !AutoCapturePrefs.isEnabled(this) || !PaymentOverlayController.canDrawOverlays(this)
+        ) return null
+        val root = rootInActiveWindow ?: return null
+        if (root.windowId != page.id || root.packageName?.toString() != page.pkg) return null
+        return root
     }
 
-    private fun inspectCurrentWindow(pkg: String) {
-        val root = rootInActiveWindow ?: return
+    private fun verifiedText(page: PaymentWindow): String? {
+        val root = verifiedRoot(page) ?: return null
         val collected = StringBuilder()
-        collectNodeText(root, collected, depth = 0, maxDepth = 18)
-        val nodeText = collected.toString().trim()
+        if (!collectNodeText(root, page, collected, depth = 0)) return null
+        return collected.toString().trim()
+    }
 
-        // 通道 1：优先尝试直接从无障碍文字节点解析（支付宝通常 50ms 内秒出）
-        if (nodeText.isNotEmpty()) {
-            val direct = PaymentTextParser.parse(
-                rawText = nodeText,
-                packageHint = pkg,
-                requireSuccessSignal = true,
-            )
-            if (direct != null) {
-                handleParsedPayment(direct, via = "节点直读")
-                return
-            }
-        }
-
-        // 通道 2：若当前处于支付结果页特征画面（如微信隐藏金额控件），自动启用 Android 11+ 内存截屏 + 本地离线中文 OCR
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && looksLikePaymentResultScreen(pkg, lastClassName, nodeText)) {
-            captureViaMemoryOcr(
-                packageHint = pkg,
-                requireSuccessSignal = true,
-                bypassCooldown = false,
-            )
+    private fun inspectCurrentWindow(page: PaymentWindow) {
+        val text = verifiedText(page) ?: return cancelPage()
+        if (!PaymentTextParser.isAutomaticResult(text)) return
+        val payment = PaymentTextParser.parse(text, page.pkg, requireSuccessSignal = true)
+        if (payment != null) {
+            handleParsedPayment(payment, page, fromOcr = false)
+        } else if (AutoCapturePrefs.canCaptureWindow(this)) {
+            captureViaMemoryOcr(page)
         }
     }
 
-    private fun looksLikePaymentResultScreen(pkg: String, cls: String, nodeText: String): Boolean {
-        if (PaymentTextParser.hasSuccessSignal(nodeText)) return true
-        val lowerCls = cls.lowercase()
-        if (pkg == PKG_WECHAT) {
-            return lowerCls.contains("paidorder") ||
-                lowerCls.contains("remittanceresult") ||
-                lowerCls.contains("payresult") ||
-                lowerCls.contains("paysuccess") ||
-                lowerCls.contains("walletorder")
-        }
-        if (pkg == PKG_ALIPAY) {
-            return lowerCls.contains("payresult") ||
-                lowerCls.contains("paysuccess") ||
-                lowerCls.contains("cashier") && nodeText.contains("完成")
-        }
-        return false
+    // 仅由用户点击磁贴发起的这一次操作可以使用整屏。后台只准截指定窗口。
+    fun triggerManualScreenOcr() {
+        if (!stopped) captureViaMemoryOcr(null)
     }
 
-    private fun captureViaMemoryOcr(
-        packageHint: String,
-        requireSuccessSignal: Boolean,
-        bypassCooldown: Boolean,
-    ) {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return
+    private fun captureViaMemoryOcr(page: PaymentWindow?) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R || ocrInFlight) return
+        val start = interruption
+        fun allowed(): Boolean {
+            if (stopped || interruption != start) return false
+            if (page == null) return true
+            if (!AutoCapturePrefs.canCaptureWindow(this)) return false
+            return PaymentTextParser.isAutomaticResult(verifiedText(page) ?: return false)
+        }
+        if (!allowed()) return
         val now = SystemClock.elapsedRealtime()
-        if (ocrInFlight) return
-        if (!bypassCooldown && now - lastOcrElapsedMs < 2500L) return
+        if (page != null && lastOcrElapsedMs?.let { now - it < 2500L } == true) return
 
         ocrInFlight = true
         lastOcrElapsedMs = now
-        AutoCapturePrefs.addLog("触发 Android 11+ 内存截屏离线 OCR...")
-
-        try {
-            takeScreenshot(
-                Display.DEFAULT_DISPLAY,
-                mainExecutor,
-                object : TakeScreenshotCallback {
-                    override fun onSuccess(screenshot: ScreenshotResult) {
-                        val hardwareBuffer = screenshot.hardwareBuffer
-                        val colorSpace = screenshot.colorSpace
-                        var softwareBitmap: Bitmap? = null
+        val callback = object : TakeScreenshotCallback {
+            override fun onSuccess(screenshot: ScreenshotResult) {
+                val buffer = screenshot.hardwareBuffer
+                val bitmap = try {
+                    if (!allowed()) null else {
+                        val hardware = Bitmap.wrapHardwareBuffer(buffer, screenshot.colorSpace)
                         try {
-                            val hwBitmap = Bitmap.wrapHardwareBuffer(hardwareBuffer, colorSpace)
-                            softwareBitmap = hwBitmap?.copy(Bitmap.Config.ARGB_8888, false)
-                            hwBitmap?.recycle()
-                        } catch (e: Exception) {
-                            AutoCapturePrefs.addLog("内存截屏转换失败: ${e.message}")
+                            hardware?.copy(Bitmap.Config.ARGB_8888, false)
                         } finally {
-                            hardwareBuffer.close()
+                            hardware?.recycle()
                         }
-
-                        val bmp = softwareBitmap
-                        if (bmp == null) {
+                    }
+                } catch (_: Exception) {
+                    AutoCapturePrefs.addLog("截屏转换失败")
+                    null
+                } finally {
+                    buffer.close()
+                }
+                if (bitmap == null) {
+                    ocrInFlight = false
+                    return
+                }
+                try {
+                    OfflineOcrHelper.recognizeBitmapAndRecycle(
+                        bitmap = bitmap,
+                        onComplete = done@{ text, elapsedMs ->
                             ocrInFlight = false
-                            return
-                        }
+                            if (!allowed()) return@done
+                            AutoCapturePrefs.addLog("离线 OCR 完成 (${elapsedMs}ms)")
+                            if (page != null && !PaymentTextParser.isAutomaticResult(text)) return@done
+                            val parsed = PaymentTextParser.parse(
+                                rawText = text,
+                                packageHint = page?.pkg.orEmpty(),
+                                requireSuccessSignal = page != null,
+                            )
+                            if (parsed != null) handleParsedPayment(parsed, page, fromOcr = true)
+                        },
+                        onError = {
+                            ocrInFlight = false
+                            AutoCapturePrefs.addLog("离线 OCR 失败")
+                        },
+                    )
+                } catch (_: Exception) {
+                    bitmap.recycle()
+                    ocrInFlight = false
+                    AutoCapturePrefs.addLog("无法启动离线 OCR")
+                }
+            }
 
-                        OfflineOcrHelper.recognizeBitmapAndRecycle(
-                            bitmap = bmp,
-                            onComplete = { text, elapsedMs ->
-                                ocrInFlight = false
-                                AutoCapturePrefs.addLog("离线 OCR 完成 (${elapsedMs}ms)")
-                                val parsed = PaymentTextParser.parse(
-                                    rawText = text,
-                                    packageHint = packageHint,
-                                    requireSuccessSignal = requireSuccessSignal,
-                                )
-                                if (parsed != null) {
-                                    handleParsedPayment(parsed, via = "离线OCR")
-                                } else {
-                                    AutoCapturePrefs.addLog("OCR 未命中有效消费结果页")
-                                }
-                            },
-                            onError = { err ->
-                                ocrInFlight = false
-                                AutoCapturePrefs.addLog("离线 OCR 出错: $err")
-                            },
-                        )
-                    }
-
-                    override fun onFailure(errorCode: Int) {
-                        ocrInFlight = false
-                        AutoCapturePrefs.addLog("系统拒绝内存截屏 (code=$errorCode)")
-                    }
-                },
-            )
-        } catch (e: Exception) {
+            override fun onFailure(errorCode: Int) {
+                ocrInFlight = false
+                AutoCapturePrefs.addLog("系统拒绝截屏 (code=$errorCode)")
+            }
+        }
+        try {
+            if (page == null) {
+                AutoCapturePrefs.addLog("主动识别当前屏幕")
+                takeScreenshot(Display.DEFAULT_DISPLAY, mainExecutor, callback)
+            } else if (Build.VERSION.SDK_INT >= 34) {
+                AutoCapturePrefs.addLog("识别指定付款窗口")
+                takeScreenshotOfWindow(page.id, mainExecutor, callback)
+            } else {
+                ocrInFlight = false
+            }
+        } catch (_: Exception) {
             ocrInFlight = false
-            AutoCapturePrefs.addLog("调用截屏异常: ${e.message}")
+            AutoCapturePrefs.addLog("无法截取指定画面")
         }
     }
 
-    private fun handleParsedPayment(payment: NativeParsedPayment, via: String) {
+    private fun stillMatches(page: PaymentWindow, payment: NativeParsedPayment, fromOcr: Boolean): Boolean {
+        // 窗口编号不变时内容也可能已切换。复核只用可见文字，绝不为确认再次截屏。
+        val text = verifiedText(page) ?: return false
+        if (!PaymentTextParser.isAutomaticResult(text)) return false
+        val current = PaymentTextParser.parse(text, page.pkg, requireSuccessSignal = true)
+        if (current == null) return fromOcr && AutoCapturePrefs.canCaptureWindow(this)
+        return current.amountCents == payment.amountCents && current.typeCode == payment.typeCode &&
+            (current.payee == payment.payee || (fromOcr && current.payee.isBlank()))
+    }
+
+    private fun handleParsedPayment(payment: NativeParsedPayment, page: PaymentWindow?, fromOcr: Boolean) {
+        if (page != null && verifiedRoot(page) == null) return
         val signature = "${payment.platformCode}:${payment.typeCode}:${payment.amountCents}:${payment.payee}"
-        val now = SystemClock.elapsedRealtime()
-        // 15 秒内同一笔支付成功页不重复弹窗
-        if (signature == lastSignature && now - lastCaptureElapsedMs < 15_000L) {
-            return
-        }
-        lastSignature = signature
-        lastCaptureElapsedMs = now
-
-        AutoCapturePrefs.addLog(
-            "[$via] 命中 ${payment.platformLabel} ¥${PaymentTextParser.formatYuan(payment.amountCents)} · ${payment.payee.ifBlank { "未知收款方" }}",
-        )
-
+        if (signature == lastSignature) return
+        AutoCapturePrefs.addLog(if (fromOcr) "离线 OCR 识别到付款结果" else "节点直读识别到付款结果")
         val draft = NativeLedgerWriter.buildDraft(this, payment) ?: return
-        PaymentOverlayController.show(this, draft)
+        val guard = page?.let { current -> { stillMatches(current, payment, fromOcr) } }
+        if (!PaymentOverlayController.showDraft(this, draft, guard)) return
+        lastSignature = signature
+        mainHandler.removeCallbacks(clearSignature)
+        mainHandler.postDelayed(clearSignature, 15_000L)
     }
 
+    // 遇到输入框或窗口归属不清时，整次放弃，避免截屏把跳过的敏感区域重新带入。
     private fun collectNodeText(
-        node: AccessibilityNodeInfo?,
+        node: AccessibilityNodeInfo,
+        page: PaymentWindow,
         out: StringBuilder,
         depth: Int,
-        maxDepth: Int,
-    ) {
-        if (node == null || depth > maxDepth || out.length > 4000) return
-        val text = node.text?.toString()?.trim()
-        if (!text.isNullOrEmpty()) {
-            out.append(text).append('\n')
-        } else {
-            val desc = node.contentDescription?.toString()?.trim()
-            if (!desc.isNullOrEmpty() && desc.length <= 60) {
-                out.append(desc).append('\n')
-            }
+    ): Boolean {
+        if (depth > 18 || out.length >= 4000 || node.windowId != page.id ||
+            node.packageName?.toString() != page.pkg || node.isPassword || node.isEditable
+        ) return false
+        val text = node.text?.toString()?.trim().orEmpty()
+        val value = text.ifEmpty { node.contentDescription?.toString()?.trim().orEmpty() }
+        if (value.isNotEmpty() && value.length <= 256) out.append(value).append('\n')
+        for (i in 0 until node.childCount) {
+            val child = node.getChild(i) ?: return false
+            if (!collectNodeText(child, page, out, depth + 1)) return false
         }
-        val childCount = node.childCount
-        for (i in 0 until childCount) {
-            val child = node.getChild(i)
-            if (child != null) {
-                collectNodeText(child, out, depth + 1, maxDepth)
-            }
-        }
+        return true
     }
 }

@@ -161,7 +161,7 @@ object NativeLedgerWriter {
                 accountName = account.name,
             )
         } catch (e: Exception) {
-            AutoCapturePrefs.addLog("读取本地数据库失败: ${e.message}")
+            AutoCapturePrefs.addLog("读取本地数据库失败")
             return null
         } finally {
             db?.close()
@@ -201,7 +201,9 @@ object NativeLedgerWriter {
                     put("created_at", now)
                     put("updated_at", now)
                 }
-                val rowId = db.insert("transactions", null, values)
+                // insert 失败可能将整行字段输出到系统日志。让异常交给外层统一处理。
+                val rowId = db.insertOrThrow("transactions", null, values)
+                if (rowId <= 0) return false
 
                 if (rememberPayeeRule && draft.payment.payee.trim().isNotEmpty()) {
                     val ruleValues = ContentValues().apply {
@@ -218,15 +220,13 @@ object NativeLedgerWriter {
                     )
                 }
                 db.setTransactionSuccessful()
-                AutoCapturePrefs.addLog(
-                    "已自动入账: ${draft.accountName} ¥${PaymentTextParser.formatYuan(draft.payment.amountCents)} (${draft.payment.payee.ifBlank { "未命名" }})",
-                )
-                return rowId > 0
             } finally {
                 db.endTransaction()
             }
+            AutoCapturePrefs.addLog("账单已写入")
+            return true
         } catch (e: Exception) {
-            AutoCapturePrefs.addLog("写入本地账单失败: ${e.message}")
+            AutoCapturePrefs.addLog("写入本地账单失败")
             return false
         } finally {
             db?.close()

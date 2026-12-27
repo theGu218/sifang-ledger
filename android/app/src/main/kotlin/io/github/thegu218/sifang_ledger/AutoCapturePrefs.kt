@@ -1,6 +1,7 @@
 package io.github.thegu218.sifang_ledger
 
 import android.content.Context
+import android.os.Build
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -11,6 +12,10 @@ import java.util.Locale
 object AutoCapturePrefs {
     private const val PREF_NAME = "sifang_auto_capture_prefs"
     private const val KEY_ENABLED = "enabled"
+    private const val KEY_WINDOW_CAPTURE = "window_capture"
+    // 关闭再打开也不能让之前排队的识别恢复执行。所有入口都在主线程。
+    internal var approvalVersion = 0L
+        private set
     private const val KEY_POPUP_MODE = "popup_mode"
     private const val KEY_COUNTDOWN_SECONDS = "countdown_seconds"
     private const val KEY_DB_PATH = "db_path"
@@ -28,7 +33,24 @@ object AutoCapturePrefs {
         prefs(context).getBoolean(KEY_ENABLED, true)
 
     fun setEnabled(context: Context, enabled: Boolean) {
-        prefs(context).edit().putBoolean(KEY_ENABLED, enabled).apply()
+        if (isEnabled(context) == enabled) return
+        val edit = prefs(context).edit().putBoolean(KEY_ENABLED, enabled)
+        if (!enabled) edit.remove(KEY_WINDOW_CAPTURE)
+        edit.apply()
+        approvalVersion++
+        PaymentOverlayController.dismissAutomatic(context)
+    }
+
+    internal fun canCaptureWindow(context: Context): Boolean =
+        Build.VERSION.SDK_INT >= 34 && isEnabled(context) &&
+            prefs(context).getBoolean(KEY_WINDOW_CAPTURE, false)
+
+    internal fun setWindowCapture(context: Context, enabled: Boolean) {
+        val allowed = enabled && Build.VERSION.SDK_INT >= 34 && isEnabled(context)
+        if (canCaptureWindow(context) == allowed) return
+        prefs(context).edit().putBoolean(KEY_WINDOW_CAPTURE, allowed).apply()
+        approvalVersion++
+        PaymentOverlayController.dismissAutomatic(context)
     }
 
     fun getPopupMode(context: Context): String =

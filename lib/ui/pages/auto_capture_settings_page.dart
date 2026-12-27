@@ -317,36 +317,31 @@ class _AutoCaptureSettingsPageState extends State<AutoCaptureSettingsPage>
                         ),
                         subtitle: Text(
                           ready
-                              ? '全部核心权限已就绪 · 支付宝/微信付款后自动弹窗'
-                              : '仅监听支付宝与微信支付成功页，纯本地离线运行不联网',
+                              ? '仅尝试识别微信和支付宝的付款结果窗口，退出过快可能漏记。'
+                              : '需开启无障碍和悬浮窗权限。无法确认付款窗口时跳过。',
                         ),
                         value: _status.enabled,
                         onChanged: _toggleEnabled,
                       ),
-                      if (_status.androidSdkInt > 0)
-                        Padding(
-                          padding: const EdgeInsets.fromLTRB(16, 0, 16, 12),
-                          child: Row(
-                            children: [
-                              Icon(
-                                _status.androidSdkInt >= 30
-                                    ? Icons.check_circle_outline_rounded
-                                    : Icons.info_outline_rounded,
-                                size: 16,
-                                color: colorScheme.primary,
-                              ),
-                              const SizedBox(width: 6),
-                              Expanded(
-                                child: Text(
-                                  _status.androidSdkInt >= 30
-                                      ? '当前系统 API ${_status.androidSdkInt}（支持 Android 11+ 无障碍内存截屏 + 内置离线中文 OCR）'
-                                      : '当前系统 API ${_status.androidSdkInt}（低于 Android 11，仅支持节点文字读取与手动截屏识图）',
-                                  style: Theme.of(context).textTheme.bodySmall,
-                                ),
-                              ),
-                            ],
-                          ),
+                      SwitchListTile(
+                        title: const Text('后台截屏识别'),
+                        subtitle: Text(
+                          _status.androidSdkInt >= 34
+                              ? '默认关闭。付款结果文字不足时，仅截取指定付款窗口，在本机识别后释放。关闭自动记账会同时关闭此项。'
+                              : '需要 Android 14 或更高版本才能限定截屏窗口。仍可主动选图识别。',
                         ),
+                        value: _status.enabled &&
+                            _status.androidSdkInt >= 34 &&
+                            _status.windowCapture,
+                        onChanged: _status.enabled && _status.androidSdkInt >= 34
+                            ? (value) async {
+                                await AutoCaptureBridge.updateSettings(
+                                  windowCapture: value,
+                                );
+                                await _reload();
+                              }
+                            : null,
+                      ),
                     ],
                   ),
                 ),
@@ -421,7 +416,7 @@ class _AutoCaptureSettingsPageState extends State<AutoCaptureSettingsPage>
                     children: [
                       _PermissionTile(
                         title: '1. 无障碍服务（核心）',
-                        subtitle: '仅限监听支付宝/微信支付结果页，识别后即焚截图',
+                        subtitle: '接收微信、支付宝的窗口事件，核对付款窗口后读取页面文字',
                         granted: _status.accessibilityEnabled,
                         actionLabel: '去开启',
                         onTap: AutoCaptureBridge.openAccessibilitySettings,
