@@ -121,6 +121,32 @@ class LedgerV2Database(dbFile: File) : Closeable {
         }
     }
 
+    /** 首次启用已经核对的候选账本，保留原有数据和修订号。 */
+    fun activateInitialStagingLedger(
+        targetLedgerId: String,
+        nowMs: Long = System.currentTimeMillis(),
+    ): ActiveLedgerState = transaction {
+        if (getActiveLedgerState() != null) throw LedgerValidationException("活跃账本已经初始化")
+        if (requireLedger(targetLedgerId).status != LedgerStatus.STAGING) {
+            throw LedgerValidationException("只能首次启用暂存账本")
+        }
+        db.execSQL(
+            "UPDATE ledgers SET status = 'active', updated_at = ? WHERE ledger_id = ?",
+            arrayOf<Any>(nowMs, targetLedgerId),
+        )
+        db.execSQL(
+            """
+            INSERT INTO active_ledger_state (singleton_id, active_ledger_id, switch_generation, updated_at)
+            VALUES (1, ?, 1, ?)
+            """,
+            arrayOf<Any>(targetLedgerId, nowMs),
+        )
+        ActiveLedgerState(targetLedgerId, 1L, nowMs)
+    }
+
+    /** 迁移维护操作与日常写入共用写锁及事务边界。 */
+    internal fun <T> inWriteTransaction(block: (SQLiteDatabase) -> T): T = transaction { block(db) }
+
     fun switchActiveLedger(
         targetLedgerId: String,
         expectedGeneration: Long,
