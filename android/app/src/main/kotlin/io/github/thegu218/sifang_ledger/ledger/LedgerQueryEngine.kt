@@ -2,7 +2,14 @@ package io.github.thegu218.sifang_ledger.ledger
 
 import android.database.Cursor
 import android.database.sqlite.SQLiteDatabase
+import io.github.thegu218.sifang_ledger.storage.CategoryType
+import io.github.thegu218.sifang_ledger.storage.EntryRole
 import io.github.thegu218.sifang_ledger.storage.LedgerV2Account
+import io.github.thegu218.sifang_ledger.storage.LedgerV2AccountEntry
+import io.github.thegu218.sifang_ledger.storage.LedgerV2Budget
+import io.github.thegu218.sifang_ledger.storage.LedgerV2Category
+import io.github.thegu218.sifang_ledger.storage.LedgerV2PayeeRule
+import io.github.thegu218.sifang_ledger.storage.RuleDirection
 import io.github.thegu218.sifang_ledger.storage.LedgerV2Constants.TOTAL_BUDGET_CATEGORY_ID
 import io.github.thegu218.sifang_ledger.storage.LedgerV2Database
 import io.github.thegu218.sifang_ledger.storage.LedgerV2Transaction
@@ -22,6 +29,38 @@ class LedgerQueryEngine(private val database: LedgerV2Database) {
             }
             LedgerSnapshot(meta.ledgerId, meta.revision, state.switchGeneration, meta.timezoneId, data)
         }
+
+    /** 按方向和显示顺序列出分类。 */
+    fun queryCategories(includeArchived: Boolean = false, ledgerId: String? = null) =
+        snapshot(ledgerId) { categories(includeArchived) }
+
+    /** 列出账户资料，历史选择器可以包含停用账户。 */
+    fun queryAccounts(includeArchived: Boolean = false, ledgerId: String? = null) =
+        snapshot(ledgerId) { accounts(includeArchived) }
+
+    /** 读取指定月的总预算和分类预算。 */
+    fun queryBudgets(yearMonth: String, ledgerId: String? = null): LedgerSnapshot<List<LedgerV2Budget>> {
+        checkedMonth(yearMonth)
+        return snapshot(ledgerId) { budgetRows(yearMonth) }
+    }
+
+    /** 按方向与归一化关键词列出私人规则。 */
+    fun queryPayeeRules(ledgerId: String? = null) = snapshot(ledgerId) { rules() }
+
+    /** 筛选、有效分录、关联退款及合计共用一次读快照。 */
+    fun queryTransactions(
+        filter: TransactionQueryFilter = TransactionQueryFilter(),
+        refundAsOfDate: String? = null,
+        ledgerId: String? = null,
+    ): LedgerSnapshot<TransactionQueryPage> {
+        filter.startDate?.let(::checkedDate)
+        filter.endDate?.let(::checkedDate)
+        refundAsOfDate?.let(::checkedDate)
+        if (filter.startDate != null && filter.endDate != null && filter.startDate > filter.endDate) {
+            throw LedgerValidationException("开始日期不能晚于结束日期")
+        }
+        return snapshot(ledgerId) { transactions(filter, refundAsOfDate) }
+    }
 
     /** 按实际分录日期回查余额，在途本金和未分配账户的支出分别列示。 */
     fun queryAccountOverview(asOfDate: String, ledgerId: String? = null): LedgerSnapshot<AccountOverview> {
@@ -173,6 +212,124 @@ private class QuerySession(private val db: SQLiteDatabase, private val ledgerId:
             buildList { while (cursor.moveToNext()) add(read(cursor)) }
         }
 
+    fun categories(all: Boolean) = rows(
+        "SELECT * FROM categories WHERE ledger_id = ?" + (if (all) "" else " AND archived = 0") +
+            " ORDER BY type, sort_order, id", listOf(ledgerId),
+    ) { it.ledgerCategory() }
+
+    fun accounts(all: Boolean) = rows(
+        "SELECT id, name, icon_name, color_value, initial_balance_cents, sort_order, is_default, archived, " +
+            "created_at, updated_at FROM accounts WHERE ledger_id = ?" + (if (all) "" else " AND archived = 0") +
+            " ORDER BY sort_order, id", listOf(ledgerId),
+    ) { it.account() }
+
+    private fun Cursor.account() = LedgerV2Account(
+        ledgerId, getString(0), getString(1), getString(2), getInt(3), getLong(4),
+        getInt(5), getInt(6) != 0, getInt(7) != 0, getLong(8), getLong(9),
+    )
+
+    fun budgetRows(month: String) = rows(
+        "SELECT id, category_id, amount_cents, updated_at FROM budgets " +
+            "WHERE ledger_id = ? AND year_month = ? ORDER BY category_id", listOf(ledgerId, month),
+    ) { LedgerV2Budget(ledgerId, it.getString(0), month, it.getString(1), it.getLong(2), it.getLong(3)) }
+
+    fun rules() = rows(
+        "SELECT * FROM payee_rules WHERE ledger_id = ? ORDER BY direction, normalized_keyword", listOf(ledgerId),
+    ) { c ->
+        LedgerV2PayeeRule(
+            ledgerId, c.text("id"),
+            RuleDirection.fromCode(c.text("direction")) ?: throw LedgerValidationException("规则方向无效"),
+            c.text("payee_keyword"), c.text("normalized_keyword"), c.text("category_id"), c.text("default_note"),
+            c.number("created_at"), c.number("updated_at"),
+        )
+    }
+
+    fun transactions(filter: TransactionQueryFilter, cutoff: String?): TransactionQueryPage {
+        val where = mutableListOf("t.ledger_id = ?")
+        val args = mutableListOf(ledgerId)
+        fun match(condition: String, value: String?) {
+            if (value != null) {
+                where += condition
+                args += value
+            }
+        }
+        fun oneOf(column: String, values: List<String>?) {
+            if (values == null) return
+            where += if (values.isEmpty()) "0" else "$column IN (${values.joinToString { "?" }})"
+            args += values
+        }
+        match("t.biz_date >= ?", filter.startDate)
+        match("t.biz_date <= ?", filter.endDate)
+        oneOf("t.kind", filter.kinds?.map { it.code })
+        oneOf("t.status", filter.statuses?.map { it.code })
+        if (!filter.includeVoided && filter.statuses == null) where += "t.status <> 'voided'"
+        match("t.source = ?", filter.source)
+        match("t.category_id = ?", filter.categoryId)
+        if (filter.uncategorizedOnly) where += "t.category_id IS NULL"
+        match(
+            "EXISTS (SELECT 1 FROM account_entries e WHERE e.ledger_id = t.ledger_id " +
+                "AND e.transaction_id = t.id AND e.active = 1 AND e.account_id = ?)", filter.accountId,
+        )
+        // 小集合直接绑定；大集合在游标结果上求交集，避免超出旧 SQLite 参数上限或破坏全局顺序。
+        val ids = filter.txIds?.toSet()
+        val largeIds = ids?.takeIf { it.size > ID_BATCH_SIZE }
+        if (largeIds == null) oneOf("t.id", ids?.toList())
+        val keyword = filter.keyword?.trim().orEmpty()
+        val matches = rows(
+            """
+            SELECT t.*, c.name AS category_name,
+                (SELECT COUNT(*) FROM source_links s WHERE s.ledger_id = t.ledger_id AND s.transaction_id = t.id) AS links
+            FROM transactions t LEFT JOIN categories c ON c.ledger_id = t.ledger_id AND c.id = t.category_id
+            WHERE ${where.joinToString(" AND ")}
+            ORDER BY t.biz_date DESC, t.occurred_at DESC, t.id DESC
+            """, args,
+        ) { c ->
+            val tx = c.transaction()
+            // Kotlin 忽略大小写匹配，避免 LIKE 通配符和 SQLite 仅折叠 ASCII 的差异。
+            if (largeIds != null && tx.id !in largeIds ||
+                filter.merchantKey != null && MerchantIdentity.from(tx.payee, tx.platform).merchantKey != filter.merchantKey ||
+                !tx.payee.contains(keyword, true) && !tx.note.contains(keyword, true)
+            ) null else Triple(tx, c.getString(c.getColumnIndexOrThrow("category_name")), Math.toIntExact(c.number("links")))
+        }.filterNotNull()
+        val items = matches.chunked(ID_BATCH_SIZE).flatMap { batch ->
+            val keys = batch.map { it.first.id }
+            val entries = rows(
+                """
+                SELECT e.*, a.name AS account_name FROM account_entries e
+                JOIN accounts a ON a.ledger_id = e.ledger_id AND a.id = e.account_id
+                WHERE e.ledger_id = ? AND e.active = 1 AND e.transaction_id IN (${keys.joinToString { "?" }})
+                ORDER BY e.rowid
+                """, listOf(ledgerId) + keys,
+            ) { c ->
+                LedgerV2AccountEntry(
+                    ledgerId, c.text("id"), c.text("transaction_id"), c.text("account_id"),
+                    EntryRole.fromCode(c.text("role")) ?: throw LedgerValidationException("分录角色无效"),
+                    c.number("delta_cents"), c.number("entry_at"), c.text("entry_date"), true, c.number("created_at"),
+                ) to c.text("account_name")
+            }.groupBy { it.first.transactionId }
+            val linked = linkedRefunds(keys, cutoff)
+            batch.map { (tx, category, count) ->
+                val active = entries[tx.id].orEmpty()
+                val refunded = if (tx.isExpense()) linked[tx.id].orEmpty().sumCents { it.amountCents } else 0L
+                TransactionListItem(
+                    tx, active.map { it.first }, category, active.associate { it.first.accountId to it.second },
+                    refunded, Math.subtractExact(tx.amountCents, refunded), count,
+                )
+            }
+        }
+        return TransactionQueryPage(
+            items, items.size,
+            items.sumCents { if (it.transaction.isExpense()) it.netAmountCents else 0L },
+            items.sumCents {
+                if (it.transaction.kind == TxKind.INCOME && it.transaction.status == TxStatus.POSTED)
+                    it.transaction.amountCents else 0L
+            },
+        )
+    }
+
+    private fun LedgerV2Transaction.isExpense() =
+        (kind == TxKind.EXPENSE || kind == TxKind.FEE) && (status == TxStatus.POSTED || status == TxStatus.PENDING_ACCOUNT)
+
     fun accountBalances(asOf: String): List<AccountBalanceItem> = rows(
         """
         SELECT a.id, a.name, a.icon_name, a.color_value, a.initial_balance_cents, a.sort_order,
@@ -187,10 +344,7 @@ private class QuerySession(private val db: SQLiteDatabase, private val ledgerId:
         """,
         listOf(asOf, ledgerId),
     ) { c ->
-        val account = LedgerV2Account(
-            ledgerId, c.getString(0), c.getString(1), c.getString(2), c.getInt(3), c.getLong(4),
-            c.getInt(5), c.getInt(6) != 0, c.getInt(7) != 0, c.getLong(8), c.getLong(9),
-        )
+        val account = c.account()
         AccountBalanceItem(
             account,
             Math.addExact(account.initialBalanceCents, c.getLong(10)),
@@ -269,15 +423,7 @@ private class QuerySession(private val db: SQLiteDatabase, private val ledgerId:
         ) { it.transaction() }
         return originals.chunked(ID_BATCH_SIZE).flatMap { batch ->
             val ids = batch.map { it.id }
-            val limit = if (cutoff == null) "" else " AND r.biz_date <= ?"
-            val linked = refunds(
-                "r.related_tx_id IN (${ids.joinToString { "?" }})$limit", ids + listOfNotNull(cutoff),
-            ).groupBy({ it.originalTxId }) {
-                LinkedRefundInfo(
-                    it.refundTxId, it.originalTxId, it.amountCents, it.arrivalDate,
-                    it.occurredAt, it.accountId, it.note,
-                )
-            }
+            val linked = linkedRefunds(ids, cutoff)
             batch.map { tx ->
                 val refunds = linked[tx.id].orEmpty()
                 val refunded = refunds.sumCents { it.amountCents }
@@ -285,6 +431,18 @@ private class QuerySession(private val db: SQLiteDatabase, private val ledgerId:
                     tx, tx.amountCents, refunded, Math.subtractExact(tx.amountCents, refunded), refunds,
                 )
             }
+        }
+    }
+
+    private fun linkedRefunds(ids: List<String>, cutoff: String?): Map<String, List<LinkedRefundInfo>> {
+        val limit = if (cutoff == null) "" else " AND r.biz_date <= ?"
+        return refunds(
+            "r.related_tx_id IN (${ids.joinToString { "?" }})$limit", ids + listOfNotNull(cutoff),
+        ).groupBy({ it.originalTxId }) {
+            LinkedRefundInfo(
+                it.refundTxId, it.originalTxId, it.amountCents, it.arrivalDate,
+                it.occurredAt, it.accountId, it.note,
+            )
         }
     }
 
@@ -449,3 +607,23 @@ private class ExpenseComparison(
                 .thenBy { it.displayName },
         )
 }
+
+
+/** 读写两条路径共用分类映射，包含归档与默认标志。 */
+internal fun Cursor.ledgerCategory(): LedgerV2Category {
+    fun text(key: String) = getString(getColumnIndexOrThrow(key))
+    fun int(key: String) = getInt(getColumnIndexOrThrow(key))
+    return LedgerV2Category(
+        text("ledger_id"), text("id"), text("name"),
+        CategoryType.fromCode(text("type")) ?: throw LedgerValidationException("分类方向无效"),
+        text("icon_name"), int("color_value"), int("sort_order"), int("is_default") != 0, int("archived") != 0,
+        getLong(getColumnIndexOrThrow("created_at")), getLong(getColumnIndexOrThrow("updated_at")),
+    )
+}
+
+/** 沿用月报明细的退款截止日，按原单业务日期升序汇总，不再访问数据库。 */
+fun buildDailyExpenses(details: List<ExpenseWithRefundsItem>): List<DailyExpenseSummary> =
+    details.groupBy { it.transaction.bizDate }.toSortedMap().map { (date, items) ->
+        val totals = items.totals()
+        DailyExpenseSummary(date, totals.gross, totals.refunded, totals.net, items.size)
+    }

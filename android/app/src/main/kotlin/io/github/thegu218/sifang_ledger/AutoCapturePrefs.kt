@@ -2,6 +2,8 @@ package io.github.thegu218.sifang_ledger
 
 import android.content.Context
 import android.os.Build
+import io.github.thegu218.sifang_ledger.bridge.LedgerV2Bridge
+import io.github.thegu218.sifang_ledger.storage.LedgerV2Database
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -13,6 +15,7 @@ object AutoCapturePrefs {
     private const val PREF_NAME = "sifang_auto_capture_prefs"
     private const val KEY_ENABLED = "enabled"
     private const val KEY_WINDOW_CAPTURE = "window_capture"
+    private const val KEY_V2_GATE_ACTIVE = "v2_gate_active"
     // 关闭再打开也不能让之前排队的识别恢复执行。所有入口都在主线程。
     internal var approvalVersion = 0L
         private set
@@ -78,6 +81,22 @@ object AutoCapturePrefs {
         if (path.isNotBlank()) {
             prefs(context).edit().putString(KEY_DB_PATH, path).apply()
         }
+    }
+
+    /** 标记新账本 v2 门禁已接管；启用后禁止旧直写通道绕过 v2 规则写入旧库。 */
+    fun isV2GateActive(context: Context): Boolean =
+        prefs(context).getBoolean(KEY_V2_GATE_ACTIVE, false)
+
+    fun setV2GateActive(context: Context, active: Boolean) {
+        prefs(context).edit().putBoolean(KEY_V2_GATE_ACTIVE, active).apply()
+    }
+
+    /** 只要 v2 门禁已启用，或磁盘上已存在 v2 账本/升级标记，就一律封口旧直写通道。 */
+    fun isLegacyWriterBlocked(context: Context): Boolean {
+        val app = context.applicationContext
+        return isV2GateActive(app) ||
+            LedgerV2Database.defaultFile(app).exists() ||
+            LedgerV2Bridge.defaultMarkerFile(app).exists()
     }
 
     fun addLog(message: String) {

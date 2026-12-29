@@ -4,20 +4,33 @@ import android.content.Intent
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.os.PowerManager
 import android.provider.Settings
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
+import io.github.thegu218.sifang_ledger.bridge.BridgeCallException
+import io.github.thegu218.sifang_ledger.bridge.LedgerV2Bridge
 import java.io.File
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
 
 class MainActivity : FlutterActivity() {
     companion object {
         private const val CHANNEL_NAME = "io.github.thegu218.sifang_ledger/auto_capture"
+        const val ACTION_QUICK_PICK_IMAGE = "io.github.thegu218.sifang_ledger.ACTION_QUICK_PICK_IMAGE"
+        const val EXTRA_QUICK_PICK_IMAGE = "quick_pick_image"
     }
 
     private var methodChannel: MethodChannel? = null
+    private var ledgerV2Channel: MethodChannel? = null
+    private var ledgerV2Bridge: LedgerV2Bridge? = null
+    private var ledgerV2Executor: ExecutorService? = null
+    private val mainHandler = Handler(Looper.getMainLooper())
     private var pendingSharedImagePath: String? = null
+    private var pendingQuickPickImage: Boolean = false
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -30,8 +43,49 @@ class MainActivity : FlutterActivity() {
         handleIncomingIntent(intent)
     }
 
+    override fun onDestroy() {
+        ledgerV2Channel?.setMethodCallHandler(null)
+        ledgerV2Channel = null
+        val bridge = ledgerV2Bridge
+        ledgerV2Bridge = null
+        val executor = ledgerV2Executor
+        ledgerV2Executor = null
+        if (executor != null) {
+            executor.execute { bridge?.close() }
+            executor.shutdown()
+        } else {
+            bridge?.close()
+        }
+        super.onDestroy()
+    }
+
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
+        // 启动新版桥接即激活 v2 门禁，封口旧直写路径。
+        AutoCapturePrefs.setV2GateActive(this, true)
+
+        val bridge = ledgerV2Bridge ?: LedgerV2Bridge.forContext(this).also { ledgerV2Bridge = it }
+        val executor = ledgerV2Executor ?: Executors.newSingleThreadExecutor { runnable ->
+            Thread(runnable, "sifang-ledger-v2").apply { isDaemon = true }
+        }.also { ledgerV2Executor = it }
+
+        val v2Channel = MethodChannel(flutterEngine.dartExecutor.binaryMessenger, LedgerV2Bridge.CHANNEL_NAME)
+        ledgerV2Channel = v2Channel
+        v2Channel.setMethodCallHandler { call, result ->
+            val rawArgs = call.arguments as? Map<*, *>
+            val method = call.method
+            executor.execute {
+                try {
+                    val response = bridge.dispatch(method, rawArgs)
+                    mainHandler.post { result.success(response) }
+                } catch (e: BridgeCallException) {
+                    mainHandler.post { result.error(e.code, e.message, null) }
+                } catch (_: Throwable) {
+                    mainHandler.post { result.error(LedgerV2Bridge.ERROR_INTERNAL, "账本服务处理失败", null) }
+                }
+            }
+        }
+
         val channel = MethodChannel(flutterEngine.dartExecutor.binaryMessenger, CHANNEL_NAME)
         methodChannel = channel
 
@@ -49,6 +103,12 @@ class MainActivity : FlutterActivity() {
                     val path = pendingSharedImagePath
                     pendingSharedImagePath = null
                     result.success(path)
+                }
+
+                "consumePendingQuickPickImage" -> {
+                    val pending = pendingQuickPickImage
+                    pendingQuickPickImage = false
+                    result.success(pending)
                 }
 
                 "getStatus" -> {
@@ -179,6 +239,15 @@ class MainActivity : FlutterActivity() {
 
     private fun handleIncomingIntent(intent: Intent?) {
         if (intent == null) return
+        if (intent.action == ACTION_QUICK_PICK_IMAGE || intent.getBooleanExtra(EXTRA_QUICK_PICK_IMAGE, false)) {
+            val channel = methodChannel
+            if (channel != null) {
+                channel.invokeMethod("onQuickPickImage", null)
+            } else {
+                pendingQuickPickImage = true
+            }
+            return
+        }
         if (intent.action != Intent.ACTION_SEND) return
         val mime = intent.type ?: return
         if (!mime.startsWith("image/")) return

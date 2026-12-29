@@ -1,7 +1,10 @@
 package io.github.thegu218.sifang_ledger.ledger
 
 import io.github.thegu218.sifang_ledger.storage.LedgerV2Account
+import io.github.thegu218.sifang_ledger.storage.LedgerV2AccountEntry
 import io.github.thegu218.sifang_ledger.storage.LedgerV2Transaction
+import io.github.thegu218.sifang_ledger.storage.TxKind
+import io.github.thegu218.sifang_ledger.storage.TxStatus
 
 /**
  * 账本查询结果的通用快照包装。
@@ -331,4 +334,46 @@ data class MonthToDateComparison(
     val categoryDiffs: List<CategoryComparisonItem>,
     /** 全部商家级差异列表（跨分类汇总）。 */
     val allMerchantDiffs: List<MerchantComparisonItem>,
+)
+
+/** 非空条件同时生效。集合为 null 表示不限，显式空集合表示不匹配。 */
+data class TransactionQueryFilter(
+    val startDate: String? = null,
+    val endDate: String? = null,
+    val kinds: Set<TxKind>? = null,
+    val statuses: Set<TxStatus>? = null,
+    val includeVoided: Boolean = false,
+    val categoryId: String? = null,
+    val uncategorizedOnly: Boolean = false,
+    val accountId: String? = null,
+    val source: String? = null,
+    val merchantKey: String? = null,
+    val keyword: String? = null,
+    val txIds: List<String>? = null,
+)
+
+/** 命中某个转账账户后，仍展示同一笔交易的全部有效分录。 */
+data class TransactionListItem(
+    val transaction: LedgerV2Transaction,
+    val activeEntries: List<LedgerV2AccountEntry>,
+    val categoryName: String?,
+    val accountNames: Map<String, String>,
+    val linkedRefundTotalCents: Long,
+    val netAmountCents: Long,
+    val sourceLinkCount: Int,
+)
+
+data class TransactionQueryPage(
+    val items: List<TransactionListItem>,
+    val filteredCount: Int,
+    val filteredExpenseNetCents: Long,
+    val filteredIncomeCents: Long,
+)
+
+data class DailyExpenseSummary(
+    val date: String,
+    val grossExpenseCents: Long,
+    val refundedExpenseCents: Long,
+    val netExpenseCents: Long,
+    val expenseCount: Int,
 )

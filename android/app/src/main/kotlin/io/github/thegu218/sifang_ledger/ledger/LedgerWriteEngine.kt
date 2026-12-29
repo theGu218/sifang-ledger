@@ -44,7 +44,9 @@ class LedgerWriteEngine(private val database: LedgerV2Database) {
     ): LedgerV2WriteOutcome<T> {
         val now = System.currentTimeMillis()
         return database.executeIdempotentWrite(ctx, now, decode, encode, resultTxId) { db, meta ->
-            status to WriteSession(db, meta, now).action()
+            val session = WriteSession(db, meta, now)
+            val result = session.action()
+            (if (session.unchanged) ReceiptStatus.NO_OP else status) to result
         }
     }
 
@@ -55,6 +57,42 @@ class LedgerWriteEngine(private val database: LedgerV2Database) {
         ctx, WriteReceipts::transaction, WriteReceipts::encode,
         resultTxId = { it.transaction.id }, action = action,
     )
+
+    /** 新增账户，期初余额不生成分录。 */
+    fun createAccount(ctx: OperationContext, cmd: CreateAccountCommand): LedgerV2WriteOutcome<AccountWriteResult> =
+        write(ctx, WriteReceipts::account, WriteReceipts::encode) { createAccount(cmd) }
+
+    /** 更新账户资料，保留归档状态和历史分录。 */
+    fun updateAccount(ctx: OperationContext, cmd: UpdateAccountCommand): LedgerV2WriteOutcome<AccountWriteResult> =
+        write(ctx, WriteReceipts::account, WriteReceipts::encode) { updateAccount(cmd) }
+
+    /** 停用或重新启用账户，保留至少一个可用账户。 */
+    fun archiveAccount(ctx: OperationContext, cmd: ArchiveAccountCommand): LedgerV2WriteOutcome<AccountWriteResult> =
+        write(ctx, WriteReceipts::account, WriteReceipts::encode) { archiveAccount(cmd) }
+
+    /** 新增指定收支方向的分类。 */
+    fun createCategory(ctx: OperationContext, cmd: CreateCategoryCommand): LedgerV2WriteOutcome<CategoryWriteResult> =
+        write(ctx, WriteReceipts::category, WriteReceipts::encode) { createCategory(cmd) }
+
+    /** 更新分类展示资料，不改变历史收支方向。 */
+    fun updateCategory(ctx: OperationContext, cmd: UpdateCategoryCommand): LedgerV2WriteOutcome<CategoryWriteResult> =
+        write(ctx, WriteReceipts::category, WriteReceipts::encode) { updateCategory(cmd) }
+
+    /** 停用或恢复分类，各方向独立检查。 */
+    fun archiveCategory(ctx: OperationContext, cmd: ArchiveCategoryCommand): LedgerV2WriteOutcome<CategoryWriteResult> =
+        write(ctx, WriteReceipts::category, WriteReceipts::encode) { archiveCategory(cmd) }
+
+    /** 删除指定预算，未命中时仅保存回执。 */
+    fun deleteBudget(ctx: OperationContext, cmd: DeleteBudgetCommand): LedgerV2WriteOutcome<BudgetDeleteResult> =
+        write(ctx, WriteReceipts::budgetDelete, WriteReceipts::encode) { deleteBudget(cmd) }
+
+    /** 按方向和归一化关键词保存私人规则。 */
+    fun upsertPayeeRule(ctx: OperationContext, cmd: UpsertPayeeRuleCommand): LedgerV2WriteOutcome<PayeeRuleWriteResult> =
+        write(ctx, WriteReceipts::payeeRule, WriteReceipts::encode) { upsertPayeeRule(cmd) }
+
+    /** 按编号删除私人规则，未命中时仅保存回执。 */
+    fun deletePayeeRule(ctx: OperationContext, cmd: DeletePayeeRuleCommand): LedgerV2WriteOutcome<PayeeRuleDeleteResult> =
+        write(ctx, WriteReceipts::ruleDelete, WriteReceipts::encode) { deletePayeeRule(cmd) }
 
     /** 期初余额独立于日常收支，设置时不产生分录。 */
     fun setAccountInitialBalance(
@@ -208,19 +246,155 @@ private class WriteSession(
 ) {
     private val ledgerId = meta.ledgerId
 
-    fun account(id: String): LedgerV2Account {
+    var unchanged = false
+        private set
+
+    private fun fields(name: String, icon: String, color: Int, order: Int) = ContentValues().apply {
+        validate(name.isNotBlank(), "名称不能为空")
+        put("name", name.trim())
+        put("icon_name", icon)
+        put("color_value", color)
+        put("sort_order", order)
+        put("updated_at", now)
+    }
+
+    private fun ContentValues.balance(cents: Long) = apply {
+        validate(cents >= 0L, "期初余额不能为负数")
+        put("initial_balance_cents", cents)
+    }
+
+    private fun insert(table: String, id: String, values: ContentValues) {
+        validate(!exists(table, "id = ?", id), "编号已存在：$id")
+        db.insertOrThrow(table, null, values.apply {
+            put("ledger_id", ledgerId)
+            put("id", id)
+            put("created_at", now)
+        })
+    }
+
+    private fun exists(table: String, where: String, vararg args: String) =
+        db.rawQuery("SELECT 1 FROM $table WHERE ledger_id = ? AND $where LIMIT 1", arrayOf(ledgerId, *args))
+            .use { it.moveToFirst() }
+
+    private fun modify(table: String, id: String, values: ContentValues) {
+        val count = db.update(table, values, "ledger_id = ? AND id = ?", arrayOf(ledgerId, id))
+        validate(count == 1, "找不到指定记录：$id")
+    }
+
+    private fun archive(table: String, id: String, archived: Boolean) =
+        modify(table, id, ContentValues().apply {
+            put("archived", archived)
+            put("updated_at", now)
+        })
+
+    fun createAccount(cmd: CreateAccountCommand): AccountWriteResult = with(cmd) {
+        val id = newId(accountId)
+        insert("accounts", id, fields(name, iconName, colorValue, sortOrder).balance(initialBalanceCents))
+        AccountWriteResult(account(id))
+    }
+
+    fun updateAccount(cmd: UpdateAccountCommand): AccountWriteResult = with(cmd) {
+        modify("accounts", accountId, fields(name, iconName, colorValue, sortOrder).balance(initialBalanceCents))
+        AccountWriteResult(account(accountId, includeArchived = true))
+    }
+
+    fun archiveAccount(cmd: ArchiveAccountCommand): AccountWriteResult = with(cmd) {
+        val old = account(accountId, includeArchived = true)
+        if (archived) {
+            validate(exists("accounts", "archived = 0 AND id <> ?", accountId), "至少保留一个可用账户")
+        }
+        unchanged = old.archived == archived
+        if (!unchanged) archive("accounts", accountId, archived)
+        AccountWriteResult(if (unchanged) old else old.copy(archived = archived, updatedAt = now))
+    }
+
+    private fun storedCategory(id: String) = db.rawQuery(
+        "SELECT * FROM categories WHERE ledger_id = ? AND id = ?", arrayOf(ledgerId, id),
+    ).use {
+        validate(it.moveToFirst(), "分类不存在：$id")
+        it.ledgerCategory()
+    }
+
+    fun createCategory(cmd: CreateCategoryCommand): CategoryWriteResult = with(cmd) {
+        val id = newId(categoryId)
+        validate(id != LedgerV2Constants.TOTAL_BUDGET_CATEGORY_ID, "分类编号不能使用总预算标识")
+        insert("categories", id, fields(name, iconName, colorValue, sortOrder).apply { put("type", type.code) })
+        CategoryWriteResult(storedCategory(id))
+    }
+
+    fun updateCategory(cmd: UpdateCategoryCommand): CategoryWriteResult = with(cmd) {
+        modify("categories", categoryId, fields(name, iconName, colorValue, sortOrder))
+        CategoryWriteResult(storedCategory(categoryId))
+    }
+
+    fun archiveCategory(cmd: ArchiveCategoryCommand): CategoryWriteResult = with(cmd) {
+        val old = storedCategory(categoryId)
+        if (archived) {
+            validate(exists("categories", "archived = 0 AND type = ? AND id <> ?", old.type.code, categoryId),
+                "同方向至少保留一个可用分类")
+        }
+        unchanged = old.archived == archived
+        if (!unchanged) archive("categories", categoryId, archived)
+        CategoryWriteResult(if (unchanged) old else old.copy(archived = archived, updatedAt = now))
+    }
+
+    fun deleteBudget(cmd: DeleteBudgetCommand): BudgetDeleteResult = with(cmd) {
+        validate(monthPattern.matches(yearMonth) && !yearMonth.startsWith("0000"), "预算年月无效")
+        unchanged = db.delete("budgets", "ledger_id = ? AND year_month = ? AND category_id = ?",
+            arrayOf(ledgerId, yearMonth, categoryId)) == 0
+        BudgetDeleteResult(yearMonth, categoryId, !unchanged)
+    }
+
+    fun deletePayeeRule(cmd: DeletePayeeRuleCommand): PayeeRuleDeleteResult {
+        unchanged = db.delete("payee_rules", "ledger_id = ? AND id = ?", arrayOf(ledgerId, cmd.ruleId)) == 0
+        return PayeeRuleDeleteResult(cmd.ruleId, !unchanged)
+    }
+
+    fun upsertPayeeRule(cmd: UpsertPayeeRuleCommand): PayeeRuleWriteResult = with(cmd) {
+        val kind = if (direction == RuleDirection.INCOME) TxKind.INCOME else TxKind.EXPENSE
+        val note = defaultNote.takeUnless { preserveExistingDefaultNote && it.isEmpty() }
+        if (ruleId == null) {
+            val draft = PayeeRuleUpsertDraft(payeeKeyword, categoryId, note, preserveExistingDefaultNote)
+            return PayeeRuleWriteResult(checkNotNull(remember(kind, draft)))
+        }
+        category(categoryId, categoryType(kind))
+        val keyword = LedgerV2DefaultSeed.normalizeRuleKeyword(payeeKeyword)
+        validate(keyword.isNotBlank(), "规则关键词不能为空")
+        val old = db.rawQuery(
+            "SELECT default_note, created_at FROM payee_rules WHERE ledger_id = ? AND id = ?",
+            arrayOf(ledgerId, ruleId),
+        ).use {
+            validate(it.moveToFirst(), "规则不存在：$ruleId")
+            LedgerV2PayeeRule(ledgerId, ruleId, direction, payeeKeyword, keyword, categoryId,
+                note ?: it.getString(0), it.getLong(1), now)
+        }
+        // 只清除目标方向的撞词行，随后原位更新。任一步失败都会随整个写事务回滚。
+        db.delete("payee_rules", "ledger_id = ? AND direction = ? AND normalized_keyword = ? AND id <> ?",
+            arrayOf(ledgerId, direction.code, keyword, ruleId))
+        modify("payee_rules", ruleId, ContentValues().apply {
+            put("direction", direction.code)
+            put("payee_keyword", payeeKeyword)
+            put("normalized_keyword", keyword)
+            put("category_id", categoryId)
+            put("default_note", old.defaultNote)
+            put("updated_at", now)
+        })
+        PayeeRuleWriteResult(old)
+    }
+
+    fun account(id: String, includeArchived: Boolean = false): LedgerV2Account {
         validate(id.isNotBlank(), "账户编号不能为空")
         return db.rawQuery(
             """
-            SELECT name, icon_name, color_value, initial_balance_cents, sort_order, is_default, created_at, updated_at
-            FROM accounts WHERE ledger_id = ? AND id = ? AND archived = 0
+            SELECT name, icon_name, color_value, initial_balance_cents, sort_order, is_default, created_at, updated_at, archived
+            FROM accounts WHERE ledger_id = ? AND id = ?
             """,
             arrayOf(ledgerId, id),
         ).use { c ->
-            validate(c.moveToFirst(), "本账本中找不到有效账户：$id")
+            validate(c.moveToFirst() && (includeArchived || c.getInt(8) == 0), "本账本中找不到有效账户：$id")
             LedgerV2Account(
                 ledgerId, id, c.getString(0), c.getString(1), c.getInt(2), c.getLong(3),
-                c.getInt(4), c.getInt(5) != 0, false, c.getLong(6), c.getLong(7),
+                c.getInt(4), c.getInt(5) != 0, c.getInt(8) != 0, c.getLong(6), c.getLong(7),
             )
         }
     }
@@ -628,6 +802,22 @@ private class WriteSession(
 
     private fun voidOne(tx: LedgerV2Transaction): LedgerV2Transaction {
         deactivate(tx.id)
+        db.execSQL(
+            """
+            UPDATE source_links SET disposition = 'voided', updated_at = ?
+            WHERE ledger_id = ? AND transaction_id = ? AND disposition = 'active'
+            """,
+            arrayOf<Any>(now, ledgerId, tx.id),
+        )
+        // 撤销后不再需要补账户，立即清理临时线索，保留核对状态与版本。
+        db.execSQL(
+            """
+            UPDATE review_items SET status = 'superseded', clue_json = '',
+                record_version = record_version + 1, updated_at = ?, resolved_at = ?
+            WHERE ledger_id = ? AND primary_tx_id = ? AND kind = 'missing_account' AND status = 'open'
+            """,
+            arrayOf<Any>(now, now, ledgerId, tx.id),
+        )
         return update(tx.copy(status = TxStatus.VOIDED))
     }
 

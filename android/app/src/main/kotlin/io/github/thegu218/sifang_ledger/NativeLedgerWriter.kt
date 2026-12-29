@@ -49,6 +49,10 @@ object NativeLedgerWriter {
     )
 
     fun buildDraft(context: Context, payment: NativeParsedPayment): NativeAutoDraft? {
+        if (AutoCapturePrefs.isLegacyWriterBlocked(context)) {
+            AutoCapturePrefs.addLog("新账本门禁已接管，旧直写通道已停用")
+            return null
+        }
         val dbFile = File(AutoCapturePrefs.getDbPath(context))
         if (!dbFile.exists()) {
             AutoCapturePrefs.addLog("数据库尚未初始化，请先打开一次私房记账")
@@ -175,6 +179,10 @@ object NativeLedgerWriter {
         chosenCategoryId: Long,
         rememberPayeeRule: Boolean,
     ): Boolean {
+        if (AutoCapturePrefs.isLegacyWriterBlocked(context)) {
+            AutoCapturePrefs.addLog("新账本门禁已接管，旧直写通道已停用")
+            return false
+        }
         val dbFile = File(AutoCapturePrefs.getDbPath(context))
         if (!dbFile.exists()) return false
 

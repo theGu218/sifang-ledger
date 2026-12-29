@@ -1,5 +1,7 @@
 package io.github.thegu218.sifang_ledger.ledger
 
+import io.github.thegu218.sifang_ledger.storage.CategoryType
+import io.github.thegu218.sifang_ledger.storage.LedgerV2Category
 import io.github.thegu218.sifang_ledger.storage.EntryRole
 import io.github.thegu218.sifang_ledger.storage.LedgerV2Account
 import io.github.thegu218.sifang_ledger.storage.LedgerV2AccountEntry
@@ -20,6 +22,61 @@ sealed class FieldPatch<out T> {
 }
 
 /** 所有金额均为 Long 型分，时间为 UTC 毫秒，日期按账本时区表示为 YYYY-MM-DD。 */
+data class CreateAccountCommand(
+    val name: String,
+    val iconName: String = "wallet",
+    val colorValue: Int = 0xFF2E7D6B.toInt(),
+    val initialBalanceCents: Long = 0L,
+    val sortOrder: Int = 0,
+    val accountId: String? = null,
+)
+
+data class UpdateAccountCommand(
+    val accountId: String,
+    val name: String,
+    val iconName: String,
+    val colorValue: Int,
+    val initialBalanceCents: Long,
+    val sortOrder: Int,
+)
+
+data class ArchiveAccountCommand(val accountId: String, val archived: Boolean = true)
+
+data class CreateCategoryCommand(
+    val name: String,
+    val type: CategoryType,
+    val iconName: String = "category",
+    val colorValue: Int = 0xFF2E7D6B.toInt(),
+    val sortOrder: Int = 0,
+    val categoryId: String? = null,
+)
+
+data class UpdateCategoryCommand(
+    val categoryId: String,
+    val name: String,
+    val iconName: String,
+    val colorValue: Int,
+    val sortOrder: Int,
+)
+
+data class ArchiveCategoryCommand(val categoryId: String, val archived: Boolean = true)
+data class DeleteBudgetCommand(val yearMonth: String, val categoryId: String)
+
+data class UpsertPayeeRuleCommand(
+    val direction: RuleDirection,
+    val payeeKeyword: String,
+    val categoryId: String,
+    val defaultNote: String = "",
+    val preserveExistingDefaultNote: Boolean = false,
+    val ruleId: String? = null,
+)
+
+data class DeletePayeeRuleCommand(val ruleId: String)
+data class CategoryWriteResult(val category: LedgerV2Category)
+data class BudgetDeleteResult(val yearMonth: String, val categoryId: String, val deleted: Boolean)
+data class PayeeRuleWriteResult(val rule: LedgerV2PayeeRule)
+data class PayeeRuleDeleteResult(val ruleId: String, val deleted: Boolean)
+
 data class SetAccountInitialBalanceCommand(val accountId: String, val initialBalanceCents: Long)
 
 /** 同一个月、同一分类只有一条预算，budgetId 用于新建时指定编号。 */
@@ -303,6 +360,43 @@ internal object WriteReceipts {
                 getString("categoryId"), getLong("amountCents"), getLong("updatedAt"),
             ),
         )
+    }
+
+    fun encode(result: CategoryWriteResult): String = with(result.category) {
+        val category = JSONObject().put("ledgerId", ledgerId).put("id", id).put("name", name)
+            .put("type", type.code).put("iconName", iconName).put("colorValue", colorValue)
+            .put("sortOrder", sortOrder).put("isDefault", isDefault).put("archived", archived)
+            .put("createdAt", createdAt).put("updatedAt", updatedAt)
+        JSONObject().put("category", category).toString()
+    }
+
+    fun category(json: String): CategoryWriteResult = with(JSONObject(json).getJSONObject("category")) {
+        CategoryWriteResult(LedgerV2Category(
+            getString("ledgerId"), getString("id"), getString("name"),
+            CategoryType.fromCode(getString("type")) ?: throw LedgerValidationException("回执分类方向无效"),
+            getString("iconName"), getInt("colorValue"), getInt("sortOrder"), getBoolean("isDefault"),
+            getBoolean("archived"), getLong("createdAt"), getLong("updatedAt"),
+        ))
+    }
+
+    fun encode(result: BudgetDeleteResult): String = with(result) {
+        JSONObject().put("yearMonth", yearMonth).put("categoryId", categoryId).put("deleted", deleted).toString()
+    }
+
+    fun budgetDelete(json: String): BudgetDeleteResult = with(JSONObject(json)) {
+        BudgetDeleteResult(getString("yearMonth"), getString("categoryId"), getBoolean("deleted"))
+    }
+
+    fun encode(result: PayeeRuleWriteResult): String = JSONObject().put("rule", result.rule.json()).toString()
+
+    fun payeeRule(json: String) = PayeeRuleWriteResult(JSONObject(json).getJSONObject("rule").rule())
+
+    fun encode(result: PayeeRuleDeleteResult): String = with(result) {
+        JSONObject().put("ruleId", ruleId).put("deleted", deleted).toString()
+    }
+
+    fun ruleDelete(json: String): PayeeRuleDeleteResult = with(JSONObject(json)) {
+        PayeeRuleDeleteResult(getString("ruleId"), getBoolean("deleted"))
     }
 
     private fun JSONObject.nullableString(key: String): String? = if (isNull(key)) null else getString(key)
