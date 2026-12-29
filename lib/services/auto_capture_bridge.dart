@@ -96,13 +96,21 @@ class AutoCaptureBridge {
   );
 
   static StreamController<String>? _sharedImageController;
+  static StreamController<void>? _quickPickImageController;
   static bool _handlerRegistered = false;
 
-  /// 当用户通过系统“分享截图 -> 私房记账”打开应用时，推送截图识别出的原始文本
+  /// 当用户通过系统“分享截图 -> 私房记账”打开应用时，推送临时截图路径。
   static Stream<String> get onSharedImagePath {
     _ensureHandler();
     _sharedImageController ??= StreamController<String>.broadcast();
     return _sharedImageController!.stream;
+  }
+
+  /// 当用户通过通知栏快捷磁贴（未开无障碍时）拉起应用时，通知直达相册选图识图。
+  static Stream<void> get onQuickPickImage {
+    _ensureHandler();
+    _quickPickImageController ??= StreamController<void>.broadcast();
+    return _quickPickImageController!.stream;
   }
 
   static void _ensureHandler() {
@@ -111,6 +119,8 @@ class AutoCaptureBridge {
     _channel.setMethodCallHandler((call) async {
       if (call.method == 'onSharedImage' && call.arguments is String) {
         _sharedImageController?.add(call.arguments as String);
+      } else if (call.method == 'onQuickPickImage') {
+        _quickPickImageController?.add(null);
       }
     });
   }
@@ -130,6 +140,16 @@ class AutoCaptureBridge {
       return await _channel.invokeMethod<String>('consumePendingSharedImage');
     } on MissingPluginException {
       return null;
+    }
+  }
+
+  /// 读取冷启动时由通知栏快捷磁贴带来的“直达相册选图”标记（读后即清）
+  static Future<bool> consumePendingQuickPickImage() async {
+    try {
+      return await _channel.invokeMethod<bool>('consumePendingQuickPickImage') ??
+          false;
+    } on MissingPluginException {
+      return false;
     }
   }
 
